@@ -1,0 +1,4 @@
+# Every text file is checked out with LF line endings, on Windows too. Git for Windows converts
+# them to CRLF by default, and then no script here runs: bash reads the carriage return as part
+# of the command, and ./docker refuses a .env.example copied with it.
+* text=auto eol=lf

@@ -1,0 +1,2011 @@
+name: CI — Lint & Smoke Test
+
+# Every pull request runs CI, a documentation-only one included: master requires the three
+# jobs below to pass, and GitHub leaves the checks of a run skipped by a path filter pending,
+# which blocks the merge. Pushes run CI only on master — a branch is tested through its pull
+# request, so a commit is not tested twice.
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master, main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: sudo apt-get update -y && sudo apt-get install -y shellcheck
+
+      - name: Lint scripts
+        run: |
+          shellcheck -e SC1091 docker autostart.sh
+          # The root password reaches the database container only through _root_exec's environment —
+          # never on a command line (-p…, --password=…, -e MYSQL_PWD=…), where ps would show it. Its
+          # only uses: the two .env checks (empty, placeholder) and _root_exec. Messages may print
+          # the name of the setting in bold; that form is dropped before the check, and any other
+          # mention has to be one of the three lines.
+          if grep -n 'DB_ROOT_PASSWORD' docker | grep -v '^[0-9]*:\s*#' \
+               | sed -E 's/\\033\[1m ?DB_ROOT_PASSWORD\\033\[0m//g' | grep 'DB_ROOT_PASSWORD' \
+               | grep -vE -- '^[0-9]+:if \[ "\$\{ENV_LOADED\}" = "1" \] && \[ -z "\$\{DB_ROOT_PASSWORD:-\}" \]; then$|^[0-9]+:  if \[ "\$\{DB_ROOT_PASSWORD\}" = "\$\{PLACEHOLDER_ROOT_PASSWORD\}" \]; then$|^[0-9]+:\s*MYSQL_PWD="\$\{DB_ROOT_PASSWORD\}" docker exec \$\{opts\[@\]\+"\$\{opts\[@\]\}"\} -e MYSQL_PWD "\$\{DB_CONTAINER\}" "\$@"$'; then
+            echo "::error::DB_ROOT_PASSWORD used outside the .env checks and _root_exec"; exit 1
+          fi
+          # autostart.sh never needs the database password at all.
+          if grep -nE 'DB_ROOT_PASSWORD|MYSQL_PWD' autostart.sh; then
+            echo "::error::autostart.sh handles the database password"; exit 1
+          fi
+          # Both scripts tell a hub of another Compose project by the fixed container names: their
+          # lists have to name every container_name of docker-compose.yml, and nothing else.
+          in_compose=$(sed -n 's/^ *container_name: *//p' docker-compose.yml | sort | tr '\n' ' ')
+          [ -n "$in_compose" ]
+          for script in docker autostart.sh; do
+            in_script=$(sed -n 's/^readonly HUB_CONTAINERS=(\(.*\))$/\1/p' "$script" | tr ' ' '\n' | sort | tr '\n' ' ')
+            [ "$in_script" = "$in_compose" ] || { echo "::error::HUB_CONTAINERS in ${script} (${in_script}) differs from docker-compose.yml (${in_compose})"; exit 1; }
+          done
+
+      # ./docker and Docker Compose read .env separately. The script accepts only values both read
+      # the same way and names the offending line without ever printing its value. Removing a
+      # route made here is used because it reads .env and needs no Docker (help does not read
+      # .env at all); the smoke test starts the hub with a quoted password.
+      - name: .env values the script refuses and accepts
+        run: |
+          plain() { sed 's/\x1b\[[0-9;]*m//g'; }
+          check() { : > traefik/dynamic/route-envcheck.localhost.yml; ./docker route-remove envcheck.localhost; }
+          while IFS= read -r value; do
+            printf 'TZ=Europe/Warsaw\nDB_ROOT_PASSWORD=%s\n' "$value" > .env
+            if out=$(check 2>&1 >/dev/null </dev/null); then echo "::error::accepted: ${value}"; exit 1; fi
+            grep -q '^ ERROR  .env line 2 (DB_ROOT_PASSWORD): ' < <(plain <<< "$out") || { echo "::error::${value}: ${out}"; exit 1; }
+            if [ "${#value}" -gt 3 ] && grep -qF -- "$value" <<< "$out"; then echo "::error::the message repeats the value"; exit 1; fi
+          done <<'VALUES'
+          abc$def
+          abc def
+          abc&def
+          abc;def
+          it's
+          Pa$$w0rd2026
+          Pa$1word
+          My\Secret9
+          k#9$Lm!2@Qz
+          "Pa$$word"
+          "back\slash"
+          "tick`x`"
+          'it's'
+          'unterminated
+          'ends with a backslash\'
+          ~tilde
+          $(id)
+          VALUES
+          while IFS= read -r value; do
+            printf '# comment\n\nexport TZ=Europe/Warsaw\nDB_ROOT_PASSWORD=%s\n' "$value" > .env
+            check >/dev/null </dev/null || { echo "::error::refused: ${value}"; exit 1; }
+          done <<'VALUES'
+          abc123
+          p@ss:w/o%rd
+          Str0ng!Pass#2026
+          plain   # trailing comment
+          'my$trong pa#ssword'
+          'Pa$$w0rd & ; | > < ( ) ` " \ ~ * ? !'
+          "double quoted with space; and & and '"
+          VALUES
+          # Comments: Compose reads one after an empty value, or behind a tab, as part of the value,
+          # so both are refused; behind a quoted value, and with the key indented, both agree.
+          printf 'TZ=Europe/Warsaw\nDB_ROOT_PASSWORD= # set me\n' > .env
+          out=$(check 2>&1 >/dev/null) && { echo "::error::a comment after an empty value accepted"; exit 1; }
+          grep -q 'line 2 (DB_ROOT_PASSWORD): a comment right after an empty value' < <(plain <<< "$out")
+          printf 'TZ=Europe/Warsaw\nDB_ROOT_PASSWORD=abc123\t# note\n' > .env
+          out=$(check 2>&1 >/dev/null) && { echo "::error::a comment behind a tab accepted"; exit 1; }
+          grep -q 'line 2 (DB_ROOT_PASSWORD): ' < <(plain <<< "$out")
+          printf "  TZ=Europe/Warsaw\n\tDB_ROOT_PASSWORD='abc 123'\t# note\n" > .env
+          check >/dev/null
+          # Windows line endings are reported once for the whole file, and a line that is no
+          # assignment is named too; a last line without a newline is still read.
+          printf 'TZ=Europe/Warsaw\r\n\r\nDB_ROOT_PASSWORD=abc 123\r\n' > .env
+          out=$(check 2>&1 >/dev/null) && { echo "::error::CRLF accepted"; exit 1; }
+          grep -q '^ ERROR  .env has Windows line endings (CRLF) on 3 of its lines, the first is line 1\.' < <(plain <<< "$out")
+          [ "$(grep -c 'CRLF' <<< "$out")" = 1 ]
+          grep -q 'line 3 (DB_ROOT_PASSWORD): ' < <(plain <<< "$out")
+          printf 'TZ=Europe/Warsaw\necho hello\nDB_ROOT_PASSWORD=abc 123' > .env
+          out=$(check 2>&1 >/dev/null) && { echo "::error::a non-assignment line accepted"; exit 1; }
+          grep -q 'line 2: not a KEY=value line' <<< "$out"
+          grep -q 'line 3 (' < <(plain <<< "$out")
+          # A form feed is whitespace, but not to the shell: it would run the whole line as a
+          # command and print it, value included, in its "command not found" error.
+          printf 'TZ=Europe/Warsaw\n\fDB_ROOT_PASSWORD=formFeedSecret1\n' > .env
+          out=$(check 2>&1 >/dev/null) && { echo "::error::a form feed before the key accepted"; exit 1; }
+          grep -q 'line 2: not a KEY=value line' <<< "$out"
+          if grep -q 'formFeedSecret1' <<< "$out"; then echo "::error::the message repeats the value"; exit 1; fi
+          # A byte order mark, which some Windows editors put in front of the first line.
+          printf '\xef\xbb\xbfTZ=Europe/Warsaw\nDB_ROOT_PASSWORD=abc123\n' > .env
+          out=$(check 2>&1 >/dev/null) && { echo "::error::a byte order mark accepted"; exit 1; }
+          grep -q 'line 1: the file starts with a byte order mark' <<< "$out"
+          rm -f .env traefik/dynamic/route-envcheck.localhost.yml
+
+      # A fresh clone has no .env yet, and a .env may hold a line that needs fixing: the help, the
+      # version and the answer to a mistyped command must not depend on either. The help does not
+      # clear the screen, and a command that works on the hub still asks for .env.
+      - name: help, version and an unknown command need no .env
+        run: |
+          version=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' docker)
+          [ -n "$version" ]
+          try() {
+            local arg out
+            for arg in help --help -h; do
+              out=$(TERM=xterm ./docker "$arg") || { echo "::error::./docker $arg failed ($1)"; exit 1; }
+              grep -q 'route-add' <<< "$out" || { echo "::error::./docker $arg printed no command list ($1)"; exit 1; }
+              if grep -q $'\033\\[H' <<< "$out"; then echo "::error::./docker $arg clears the screen"; exit 1; fi
+            done
+            [ "$(./docker --version)" = "DockerMaster ${version}" ] || { echo "::error::--version ($1)"; exit 1; }
+            if out=$(TERM=xterm ./docker frobnicate 2>&1); then echo "::error::an unknown command succeeded ($1)"; exit 1; fi
+            grep -q 'Unknown command' <<< "$out" || { echo "::error::${out}"; exit 1; }
+            [ "$(wc -l <<< "$out")" = 1 ] || { echo "::error::an unknown command printed more than one line ($1)"; exit 1; }
+          }
+          rm -f .env
+          try "no .env"
+          printf 'DB_ROOT_PASSWORD=abc def\n' > .env
+          try "a line of .env to fix"
+          rm .env
+          if out=$(./docker status 2>&1); then echo "::error::status ran without .env"; exit 1; fi
+          grep -q 'Nie znaleziono pliku .env' <<< "$out" || { echo "::error::${out}"; exit 1; }
+          # No arguments at all: the list of commands, and an exit code that says nothing was done.
+          if out=$(./docker); then echo "::error::./docker without arguments reported success"; exit 1; fi
+          grep -q 'route-add' <<< "$out"
+
+      - name: autostart hook install and uninstall
+        run: |
+          # Without a user systemd (a fake systemctl in ~/.local/bin, which the script adds to
+          # PATH): only the ~/.bashrc entry remains, and --install succeeds.
+          nosystemd() { mkdir -p "$HOME/.local/bin"; printf '#!/bin/sh\nexit 1\n' > "$HOME/.local/bin/systemctl"; chmod +x "$HOME/.local/bin/systemctl"; }
+          export HOME="$(mktemp -d)"
+          nosystemd
+          printf 'alias ll="ls -l"\n' > "$HOME/.bashrc"
+          ./autostart.sh --install
+          ./autostart.sh --install
+          [ "$(grep -c 'dockermaster autostart >>>' "$HOME/.bashrc")" = 1 ]
+          ./autostart.sh --uninstall
+          [ "$(cat "$HOME/.bashrc")" = 'alias ll="ls -l"' ]
+          # Without the end marker, --uninstall refuses and removes nothing — a sed range
+          # with no end would take the rest of the file with it.
+          ./autostart.sh --install
+          sed -i '/dockermaster autostart <<</d' "$HOME/.bashrc"
+          echo 'export KEEP=1' >> "$HOME/.bashrc"
+          cp "$HOME/.bashrc" "$HOME/before"
+          if ./autostart.sh --uninstall; then
+            echo "::error::--uninstall zgłosił sukces przy bloku bez znacznika końca"
+            exit 1
+          fi
+          cmp "$HOME/.bashrc" "$HOME/before"
+          # A file with no final newline (what VS Code saves by default): the block starts on a
+          # line of its own, the file stays valid, and --uninstall gives the content back.
+          export HOME="$(mktemp -d)"
+          nosystemd
+          printf 'alias ll="ls -l"\nexport EDITOR=nano' > "$HOME/.bashrc"
+          ./autostart.sh --install
+          bash -n "$HOME/.bashrc"
+          [ "$(sed -n 2p "$HOME/.bashrc")" = 'export EDITOR=nano' ]
+          ./autostart.sh --uninstall
+          [ "$(cat "$HOME/.bashrc")" = "$(printf 'alias ll="ls -l"\nexport EDITOR=nano')" ]
+          # A block that 2.4.5 glued to the last line: --install points to --uninstall, which
+          # gives that line back and removes the block, lines after it included.
+          printf 'alias ll="ls -l"\nexport EDITOR=nano# >>> dockermaster autostart >>>\n# Keeps the DockerMaster hub and project containers running after restarts.\n[ -x /x ] && setsid -f /x </dev/null >/dev/null 2>&1\n# <<< dockermaster autostart <<<\nexport AFTER=1\n' > "$HOME/.bashrc"
+          if ./autostart.sh --install; then echo "::error::--install accepted a damaged block"; exit 1; fi
+          ./autostart.sh --uninstall
+          [ "$(cat "$HOME/.bashrc")" = "$(printf 'alias ll="ls -l"\nexport EDITOR=nano\nexport AFTER=1')" ]
+          # The same with the comment line of the earlier versions and a path whose special
+          # characters printf %q wrote behind backslashes.
+          printf 'export EDITOR=nano# >>> dockermaster autostart >>>\n# Przywraca hub DockerMaster i kontenery projektów po restarcie Windows.\n[ -x /a\\ b\\&c/x ] && setsid -f /a\\ b\\&c/x </dev/null >/dev/null 2>&1\n# <<< dockermaster autostart <<<\n' > "$HOME/.bashrc"
+          ./autostart.sh --uninstall
+          [ "$(cat "$HOME/.bashrc")" = 'export EDITOR=nano' ]
+          # Something added to the call (it may be the user's) is not removed: the file stays.
+          printf 'export EDITOR=nano# >>> dockermaster autostart >>>\n# Keeps the DockerMaster hub and project containers running after restarts.\n[ -x /x ] && setsid -f /x </dev/null >/dev/null 2>&1; export KEEP_ME=1\n# <<< dockermaster autostart <<<\n' > "$HOME/.bashrc"
+          cp "$HOME/.bashrc" "$HOME/before"
+          if ./autostart.sh --uninstall; then echo "::error::--uninstall removed a call with an addition"; exit 1; fi
+          cmp "$HOME/.bashrc" "$HOME/before"
+          # The repair touches nothing but that exact block: with other lines between the markers
+          # (they may be the user's) the file is left as it is.
+          printf 'if true; then\n  # >>> dockermaster autostart >>>\n  [ -x /x ] && setsid -f /x\nfi\nkeep_me=1\n# <<< dockermaster autostart <<<\n' > "$HOME/.bashrc"
+          cp "$HOME/.bashrc" "$HOME/before"
+          if ./autostart.sh --uninstall; then echo "::error::--uninstall removed lines that are not its block"; exit 1; fi
+          cmp "$HOME/.bashrc" "$HOME/before"
+          # ~/.bashrc kept as a symlink (a dotfiles repository) stays a symlink.
+          export HOME="$(mktemp -d)"
+          nosystemd
+          mkdir "$HOME/dotfiles"
+          printf 'alias ll="ls -l"\n' > "$HOME/dotfiles/bashrc"
+          ln -s "$HOME/dotfiles/bashrc" "$HOME/.bashrc"
+          ./autostart.sh --install
+          ./autostart.sh --uninstall
+          [ -L "$HOME/.bashrc" ]
+          [ "$(cat "$HOME/dotfiles/bashrc")" = 'alias ll="ls -l"' ]
+          # A path with special characters reaches the entry untouched: setsid is replaced by
+          # a function that records what it was given to run.
+          export HOME="$(mktemp -d)"
+          nosystemd
+          odd="$HOME/hub \$HOME \"q\" \`x\`"
+          mkdir -p "$odd"
+          cp autostart.sh "$odd/"
+          "$odd/autostart.sh" --install
+          bash -n "$HOME/.bashrc"
+          hook=$(grep -F 'setsid -f' "$HOME/.bashrc")
+          bash -c "setsid() { printf '%s' \"\$2\" > \"\$HOME/target\"; }; ${hook}"
+          [ "$(cat "$HOME/target")" = "$odd/autostart.sh" ]
+
+      # --uninstall stops the watchers of this script — found by the lock they hold, however they
+      # were started — and nothing else, e.g. not an editor that merely has autostart.sh open.
+      - name: autostart --uninstall stops only real watchers
+        run: |
+          export HOME="$(mktemp -d)"
+          mkdir -p "$HOME/.local/bin"
+          printf '#!/bin/sh\nexit 1\n' > "$HOME/.local/bin/systemctl"
+          chmod +x "$HOME/.local/bin/systemctl"
+          ./autostart.sh --install >/dev/null
+          DOCKERMASTER_AUTOSTART_POLL=1 ./autostart.sh &
+          watcher=$!
+          python3 - "$PWD/autostart.sh" <<< 'import time; time.sleep(600)' &
+          editor=$!
+          sleep 2
+          ./autostart.sh --uninstall
+          sleep 1
+          if kill -0 "$watcher" 2>/dev/null; then echo "::error::the watcher is still running"; exit 1; fi
+          kill -0 "$editor" || { echo "::error::--uninstall killed a process that only mentions the script"; exit 1; }
+          kill "$editor"
+          # A refusal to edit ~/.bashrc (no end marker) is reported by the exit code, but the
+          # watcher is stopped all the same.
+          ./autostart.sh --install
+          sed -i '/dockermaster autostart <<</d' "$HOME/.bashrc"
+          DOCKERMASTER_AUTOSTART_POLL=1 ./autostart.sh &
+          watcher=$!
+          sleep 2
+          if ./autostart.sh --uninstall; then echo "::error::--uninstall reported success for a block with no end marker"; exit 1; fi
+          sleep 1
+          if kill -0 "$watcher" 2>/dev/null; then echo "::error::the watcher survived a refused --uninstall"; exit 1; fi
+
+      # The fake systemctl and loginctl record their calls. Lingering cannot be enabled without
+      # privileges, so --install prints a sudo command instead of reporting an error.
+      - name: autostart installs and removes the systemd user service
+        run: |
+          # The GitHub runner has XDG_CONFIG_HOME set — without overriding it, the service would land
+          # in the runner's real ~/.config rather than in the temporary home directory.
+          export HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          bin="$HOME/.local/bin"
+          mkdir -p "$bin"
+          printf '#!/bin/sh\necho "systemctl $*" >> "$HOME/calls"\n' > "$bin/systemctl"
+          printf '#!/bin/sh\necho "loginctl $*" >> "$HOME/calls"\ncase "$*" in *show-user*) echo no ;; *enable-linger*) exit 1 ;; esac\n' > "$bin/loginctl"
+          chmod +x "$bin/systemctl" "$bin/loginctl"
+          unit="$HOME/.config/systemd/user/dockermaster-autostart.service"
+          out=$(./autostart.sh --install)
+          grep -q 'sudo loginctl enable-linger' <<< "$out"
+          grep -qx "ExecStart=/bin/bash \"$PWD/autostart.sh\" --watch" "$unit"
+          grep -qx 'systemctl --user enable --now dockermaster-autostart.service' "$HOME/calls"
+          # Stopping the service must not kill the servers the watcher started.
+          grep -qx 'KillMode=process' "$unit"
+          grep -q 'dockermaster autostart >>>' "$HOME/.bashrc"
+          ./autostart.sh --uninstall
+          [ ! -e "$unit" ]
+          grep -qx 'systemctl --user disable --now dockermaster-autostart.service' "$HOME/calls"
+          # if, not "! grep": a negated command does not abort the step under set -e.
+          if grep -q 'dockermaster autostart' "$HOME/.bashrc"; then echo "::error::wpis został w .bashrc"; exit 1; fi
+          # A path with characters systemd interprets ($, %, ", \, `): a quoted argument
+          # with $ and % doubled, and systemd accepts the file without errors.
+          odd="$HOME/hub \$HOME \"q\" %h \`x\` back\\slash"
+          mkdir -p "$odd"
+          cp autostart.sh "$odd/"
+          "$odd/autostart.sh" --install >/dev/null
+          grep -qxF 'ExecStart=/bin/bash "'"$HOME"'/hub $$HOME \"q\" %%h `x` back\\slash/autostart.sh" --watch' "$unit"
+          if command -v systemd-analyze >/dev/null; then
+            # verify also loads the runner's own units and reports their problems (e.g.
+            # "/usr/lib/systemd/system/xfs_scrub_all.service:26: Support for option
+            # CPUAccounting= has been removed"); only messages about our unit count.
+            systemd-analyze verify "$unit" 2>&1 \
+              | { grep -v -E 'Documentation|^/(usr/lib|lib|etc|run)/systemd/' || true; } | tee "$HOME/verify"
+            [ ! -s "$HOME/verify" ]
+          fi
+
+  compose-lint:
+    name: Lint (docker compose config)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Copy .env.example to .env
+        run: cp .env.example .env
+
+      # `docker compose config --quiet` alone is NOT enough: on a typo in a variable
+      # name it exits with code 0 and only prints the warning
+      # "variable is not set. Defaulting to a blank string" to stderr, substituting an empty
+      # value. That is why we treat any output on stderr as an error.
+      - name: Validate docker-compose.yml
+        run: |
+          set -o pipefail
+          err=$(docker compose config --quiet 2>&1 >/dev/null) || {
+            echo "$err" >&2
+            echo "::error::docker-compose.yml jest nieprawidłowy"
+            exit 1
+          }
+          if [ -n "$err" ]; then
+            echo "$err" >&2
+            echo "::error::docker compose zgłosił ostrzeżenia (np. nieustawiona zmienna) — traktuję je jako błąd"
+            exit 1
+          fi
+          echo "docker-compose.yml OK, brak ostrzeżeń"
+
+  smoke-test:
+    name: Smoke test (start huba)
+    runs-on: ubuntu-latest
+    needs: [lint, compose-lint]
+    env:
+      # Characters the shell and Compose treat differently when unquoted: the whole run proves
+      # that the script and MariaDB end up with the same password.
+      CI_ROOT_PASSWORD: 'Ci$$Pass w0rd&#1'
+    steps:
+      - uses: actions/checkout@v4
+
+      # The placeholder from .env.example is public. A hub with no database yet must refuse it
+      # and create nothing.
+      - name: start refuses the placeholder password
+        run: |
+          cp .env.example .env
+          if out=$(./docker start 2>&1); then echo "::error::start accepted the placeholder password"; exit 1; fi
+          grep -q 'is still the placeholder from' <<< "$out" || { echo "::error::${out}"; exit 1; }
+          [ -z "$(docker ps -aq --filter label=com.docker.compose.project=dockermaster)" ]
+          [ -z "$(docker volume ls -q --filter name=dockermaster_)" ]
+          # When Docker cannot say whether the volume exists, start stops as well, with Docker's
+          # own error instead of advice about the password. A Docker that does not answer at all is
+          # caught earlier, by the check every command begins with; the shim makes only the volume
+          # query fail, to reach the check that guards the placeholder.
+          if out=$(DOCKER_HOST=unix:///nonexistent.sock ./docker start 2>&1); then echo "::error::start went on without Docker"; exit 1; fi
+          grep -q 'Docker does not answer' <<< "$out" || { echo "::error::${out}"; exit 1; }
+          if grep -q 'is still the placeholder from' <<< "$out"; then echo "::error::advice about the password although Docker did not answer"; exit 1; fi
+          shim="$(mktemp -d)"
+          printf '#!/bin/sh\nif [ "$1 $2" = "volume inspect" ]; then echo "Error response from daemon: simulated failure" >&2; exit 1; fi\nexec %s "$@"\n' "$(command -v docker)" > "$shim/docker"
+          chmod +x "$shim/docker"
+          if out=$(PATH="$shim:$PATH" ./docker start 2>&1); then echo "::error::start went on without knowing whether the database exists"; exit 1; fi
+          grep -q 'Could not check whether the database volume' <<< "$out" || { echo "::error::${out}"; exit 1; }
+          grep -q 'simulated failure' <<< "$out" || { echo "::error::Docker's own error is not shown: ${out}"; exit 1; }
+          if grep -q 'is still the placeholder from' <<< "$out"; then echo "::error::advice about the password although the volume could not be checked"; exit 1; fi
+          [ -z "$(docker ps -aq --filter label=com.docker.compose.project=dockermaster)" ]
+
+      - name: Write .env with a quoted password
+        run: |
+          grep -v '^DB_ROOT_PASSWORD=' .env.example > .env
+          printf "DB_ROOT_PASSWORD='%s'\n" "$CI_ROOT_PASSWORD" >> .env
+
+      # Without the checks a missing tool showed as "command not found" from the middle of the
+      # script, as the Docker CLI's usage text, or (openssl) as no message at all and code 127.
+      # The first PATH is the real one without openssl, the second adds a docker without Compose.
+      - name: A missing tool is named before anything is done
+        run: |
+          plain() { sed 's/\x1b\[[0-9;]*m//g'; }
+          shim=/tmp/no-openssl
+          mkdir "$shim"
+          IFS=: read -r -a dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            for f in "$d"/*; do
+              n=${f##*/}
+              [ "$n" != openssl ] || continue
+              [ -e "$shim/$n" ] || ln -s "$f" "$shim/$n" 2>/dev/null || true
+            done
+          done
+          [ -x "$shim/docker" ] && [ ! -e "$shim/openssl" ]
+          for cmd in start status cert 'cert-add x.localhost' 'route-add x.localhost 8001'; do
+            # shellcheck disable=SC2086
+            if out=$(PATH="$shim" ./docker $cmd 2>&1); then echo "::error::./docker $cmd worked without openssl"; exit 1; fi
+            grep -q 'The openssl command was not found' < <(plain <<< "$out") || { echo "::error::./docker $cmd: ${out}"; exit 1; }
+          done
+          [ ! -e certs ] && [ ! -e traefik/dynamic/route-x.localhost.yml ]
+          # Only what the command needs: a domain the main certificate covers takes no openssl.
+          PATH="$shim" ./docker route-add nossl.sf.localhost 8001 >/dev/null
+          PATH="$shim" ./docker route-remove nossl.sf.localhost >/dev/null
+          real="$(readlink -f "$shim/docker")"
+          rm "$shim/docker"
+          for cmd in start stop status db-list; do
+            if out=$(PATH="$shim" ./docker "$cmd" 2>&1); then echo "::error::./docker $cmd worked without docker"; exit 1; fi
+            grep -q 'The docker command was not found' < <(plain <<< "$out") || { echo "::error::./docker $cmd: ${out}"; exit 1; }
+          done
+          printf '#!/bin/sh\nif [ "$1" = compose ]; then echo "docker: unknown command: docker compose" >&2; exit 1; fi\nexec %s "$@"\n' "$real" > "$shim/docker"
+          chmod +x "$shim/docker"
+          if out=$(PATH="$shim:$PATH" ./docker status 2>&1); then echo "::error::status worked without Compose"; exit 1; fi
+          grep -q 'Docker Compose v2 (docker compose) is not available' < <(plain <<< "$out") || { echo "::error::${out}"; exit 1; }
+          printf '#!/bin/sh\nif [ "$1" = version ]; then echo "permission denied while trying to connect to the docker API" >&2; exit 1; fi\nexec %s "$@"\n' "$real" > "$shim/docker"
+          if out=$(PATH="$shim:$PATH" ./docker status 2>&1); then echo "::error::status worked without access to Docker"; exit 1; fi
+          grep -q 'not allowed to use Docker' <<< "$out" || { echo "::error::${out}"; exit 1; }
+          [ -z "$(docker ps -aq --filter label=com.docker.compose.project=dockermaster)" ]
+          # The database step uses it once more: everything there is but openssl.
+          rm "$shim/docker"
+          ln -s "$real" "$shim/docker"
+
+      # The first start creates the CA and says how to trust it — after everything else. When that
+      # start fails (a busy port 80 is the usual obstacle on Windows), the next one must still say
+      # it, once.
+      - name: The CA notice survives a first start that fails
+        run: |
+          plain() { sed 's/\x1b\[[0-9;]*m//g'; }
+          # First the CA cannot be created at all — here a folder is in the way of openssl; in life
+          # certs/ belongs to root or the disk is full. Each command says so instead of ending
+          # without a word, and nothing is left that a later one would take for the CA.
+          [ ! -e certs/ca.crt ] || { echo "::error::there is a CA already — the test proves nothing"; exit 1; }
+          mkdir -p certs/ca.crt.tmp
+          for cmd in start cert 'cert-add ci-no-ca.localhost'; do
+            # shellcheck disable=SC2086 # a command with its arguments
+            if out=$(./docker $cmd 2>&1); then echo "::error::${cmd%% *} succeeded without a CA"; exit 1; fi
+            grep -q "The hub's CA could not be created" <<< "$out" || { echo "::error::${cmd%% *} does not say that the CA could not be created: ${out}"; exit 1; }
+          done
+          if [ -e certs/ca.crt ] || [ -e certs/ca.key ]; then echo "::error::a CA that could not be created left files behind"; exit 1; fi
+          rm -r certs/ca.crt.tmp
+          # What an earlier release left on a full disk: an empty ca.crt. It is no CA.
+          : > certs/ca.crt
+          openssl genrsa -out certs/ca.key 2048 2>/dev/null
+          docker run -d --name ci_port80 -p 127.0.0.1:80:80 traefik/whoami:latest >/dev/null
+          if out=$(./docker start 2>&1); then echo "::error::start succeeded with port 80 taken"; exit 1; fi
+          [ -s certs/ca.crt ] || { echo "::error::the failed start created no CA — the test proves nothing: ${out}"; exit 1; }
+          if grep -q 'dodaj CA huba do zaufanych' <<< "$out"; then echo "::error::the failed start already showed the notice — the test proves nothing"; exit 1; fi
+          docker rm -f ci_port80 >/dev/null
+          out=$(./docker start 2>&1 | plain)
+          grep -q 'dodaj CA huba do zaufanych' <<< "$out" || { echo "::error::no CA notice after the failed first start: ${out}"; exit 1; }
+          out=$(./docker start 2>&1 | plain)
+          if grep -q 'dodaj CA huba do zaufanych' <<< "$out"; then echo "::error::the CA notice is shown again"; exit 1; fi
+
+      # On a full disk openssl ends with code 0 on Ubuntu and Debian and leaves an empty file. A
+      # command that reports success must have issued a certificate all the same, one that failed
+      # must say so, a certificate that worked must still work, and once space is freed the next
+      # run must succeed. In a container with a small certs/, so that no disk has to be filled;
+      # MariaDB's image serves because it is Ubuntu, has openssl and is needed here anyway.
+      - name: A full disk breaks no certificate
+        run: |
+          cat > /tmp/full-disk.sh <<'SH'
+          cd /hub && cp /src/docker /src/.env.example . && mkdir -p traefik/dynamic || exit 2
+          sed 's/^DB_ROOT_PASSWORD=.*/DB_ROOT_PASSWORD=ciFullDisk1/' .env.example > .env
+          works() { openssl verify -CAfile certs/ca.crt certs/dev.crt >/dev/null 2>&1 && [ "$(openssl x509 -noout -pubkey -in certs/dev.crt)" = "$(openssl pkey -pubout -in certs/dev.key)" ]; }
+          fail() { echo "::error::${mode}, ${left} kB left: $1"; exit 1; }
+          failed=0
+          for mode in 'first certificate' renewal; do
+            for left in 0 4 8 12 16 20; do
+              find certs -mindepth 1 -delete
+              [ "$mode" != renewal ] || ./docker cert >/dev/null
+              free=$(df -k --output=avail certs | tail -1)
+              dd if=/dev/zero of=certs/filler bs=1k count=$((free - left)) 2>/dev/null || fail "certs/ could not be filled"
+              if out=$(./docker cert 2>&1); then
+                works || fail "cert reported success without a certificate that works"
+              else
+                failed=$((failed + 1))
+                grep -q 'could not be' <<< "$out" || fail "cert failed without saying why: ${out}"
+                [ "$mode" != renewal ] || works || fail "a failed renewal broke the certificate that worked"
+              fi
+              rm certs/filler
+              out=$(./docker cert 2>&1) || fail "cert still fails with space freed: ${out}"
+              works || fail "no certificate that works with space freed"
+            done
+          done
+          echo "cert failed ${failed} times out of 12"
+          [ "$failed" -ge 6 ] || { echo "::error::the disk was hardly ever full — the test proves nothing"; exit 1; }
+          SH
+          docker run --rm --entrypoint bash --tmpfs /hub/certs:size=96k -v "$PWD:/src:ro" -v /tmp/full-disk.sh:/full-disk.sh:ro \
+            "mariadb:$(sed -n 's/^VERSION_MARIADB=//p' .env.example)" /full-disk.sh
+
+      - name: Start hub
+        run: ./docker start
+
+      # Compose lets variables from the shell override docker-compose.yml. A shell prepared for
+      # another project must not move the hub: with COMPOSE_PROJECT_NAME alone, start used to build
+      # a second, empty hub on new volumes.
+      - name: Compose variables from the shell do not move the hub
+        run: |
+          plain() { sed 's/\x1b\[[0-9;]*m//g'; }
+          foreign=(COMPOSE_PROJECT_NAME=ci_other COMPOSE_FILE=/nonexistent/compose.yml COMPOSE_PROFILES=ci_other
+                   COMPOSE_ENV_FILES=/dev/null COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_REMOVE_ORPHANS=true)
+          ./docker db-create ci_compose_env >/dev/null
+          started=$(docker inspect -f '{{.State.StartedAt}}' dockermaster_mariadb)
+          env "${foreign[@]}" ./docker start >/dev/null
+          [ "$(docker inspect -f '{{.State.StartedAt}}' dockermaster_mariadb)" = "$started" ] || { echo "::error::start recreated the database container"; exit 1; }
+          [ -z "$(docker volume ls -q --filter name=ci_other)" ] || { echo "::error::volumes of a second hub: $(docker volume ls -q --filter name=ci_other)"; exit 1; }
+          [ -z "$(docker ps -aq --filter label=com.docker.compose.project=ci_other)" ]
+          env "${foreign[@]}" ./docker db-list | grep -q ci_compose_env
+          out=$(env "${foreign[@]}" ./docker status | plain)
+          if sed -n '/^Kontenery projektów/,/^Trasy/p' <<< "$out" | grep -q 'dockermaster_'; then echo "::error::status lists hub containers as project containers"; exit 1; fi
+          grep -q 'dockermaster_mariadb' <<< "$out"
+          printf 'y\n' | env "${foreign[@]}" ./docker db-drop ci_compose_env >/dev/null
+
+      # Ranges such as [a-z] and [0-9] mean ASCII only in the C locale. In the locale of a system
+      # language they take in letters like é and digits of other scripts: the hub created a
+      # database called łódka and signed a certificate for café.localhost.
+      - name: Names are checked the same way in every system language
+        run: |
+          locale -a | grep -qix 'en_US\.utf-\?8' || sudo locale-gen en_US.UTF-8 >/dev/null
+          widens=1
+          # shellcheck disable=SC2016
+          LC_ALL=en_US.UTF-8 bash -c '[[ "é" =~ ^[a-z]$ ]]' || widens=0
+          [ "$widens" = 1 ] || echo "::warning::in this en_US.UTF-8 the range [a-z] is ASCII only, so the checks below prove nothing"
+          for host in 'café.localhost' 'łódka.localhost' 'app.żółw.localhost'; do
+            if out=$(LC_ALL=en_US.UTF-8 ./docker route-add "$host" 8001 2>&1); then echo "::error::route-add accepted ${host}"; exit 1; fi
+            grep -q 'Invalid domain' <<< "$out" || { echo "::error::${out}"; exit 1; }
+            if out=$(LC_ALL=en_US.UTF-8 ./docker cert-add "$host" 2>&1); then echo "::error::cert-add accepted ${host}"; exit 1; fi
+            grep -q 'Invalid domain' <<< "$out" || { echo "::error::${out}"; exit 1; }
+          done
+          if out=$(LC_ALL=en_US.UTF-8 ./docker route-add port.sf.localhost '٣٣' 2>&1); then echo "::error::route-add accepted a port in Arabic-Indic digits"; exit 1; fi
+          grep -q 'Nieprawidłowy port' <<< "$out" || { echo "::error::${out}"; exit 1; }
+          if out=$(LC_ALL=en_US.UTF-8 ./docker db-create 'łódka' 2>&1); then echo "::error::db-create accepted łódka"; exit 1; fi
+          grep -q 'Nieprawidłowa nazwa bazy' <<< "$out" || { echo "::error::${out}"; exit 1; }
+          [ -z "$(find traefik/dynamic -name 'route-*' -o -name 'cert-*')" ]
+          [ ! -e certs/domains ] || [ -z "$(ls certs/domains)" ]
+          # The same locale leaves valid names alone.
+          LC_ALL=en_US.UTF-8 ./docker route-add locale.sf.localhost 8001 >/dev/null
+          LC_ALL=en_US.UTF-8 ./docker route-remove locale.sf.localhost >/dev/null
+          # What an earlier release created under such a name can still be removed, in the locale
+          # it was created in: the stricter rule is for new names only.
+          if [ "$widens" = 1 ]; then
+            : > 'traefik/dynamic/route-café.localhost.yml'
+            : > 'traefik/dynamic/cert-café.localhost.yml'
+            LC_ALL=en_US.UTF-8 ./docker route-remove 'café.localhost' >/dev/null || { echo "::error::a route with an old non-ASCII name cannot be removed"; exit 1; }
+            LC_ALL=en_US.UTF-8 ./docker cert-remove 'café.localhost' >/dev/null || { echo "::error::a certificate with an old non-ASCII name cannot be removed"; exit 1; }
+            [ -z "$(find traefik/dynamic -name '*café*')" ]
+          fi
+          # A system language can also make a range narrower than ASCII: with glibc, [a-z] has no
+          # i in tr_TR.UTF-8. A name the hub accepts there must stay one it can remove — a check
+          # of existing names in the system locale alone refused it as invalid.
+          locale -a | grep -qix 'tr_TR\.utf-\?8' || sudo locale-gen tr_TR.UTF-8 >/dev/null
+          narrows=1
+          # shellcheck disable=SC2016
+          if LC_ALL=tr_TR.UTF-8 bash -c '[[ "i" =~ ^[a-z]$ ]]'; then narrows=0; fi
+          [ "$narrows" = 1 ] || echo "::warning::in this tr_TR.UTF-8 the range [a-z] holds every ASCII letter, so the checks below prove nothing"
+          LC_ALL=tr_TR.UTF-8 ./docker route-add ci-init.localhost 8001 >/dev/null
+          [ -f traefik/dynamic/route-ci-init.localhost.yml ] && [ -f traefik/dynamic/cert-ci-init.localhost.yml ]
+          LC_ALL=tr_TR.UTF-8 ./docker route-remove ci-init.localhost >/dev/null || { echo "::error::a route added under tr_TR.UTF-8 cannot be removed there"; exit 1; }
+          LC_ALL=tr_TR.UTF-8 ./docker cert-remove ci-init.localhost >/dev/null || { echo "::error::a certificate added under tr_TR.UTF-8 cannot be removed there"; exit 1; }
+          [ -z "$(find traefik/dynamic certs/domains -name '*ci-init*')" ]
+
+      # A password that differs from the one in the database must be named as the cause at once,
+      # not after a minute of waiting for a "slow" server.
+      - name: A wrong root password is reported as such
+        run: |
+          cp .env .env.good
+          sed -i "s/^DB_ROOT_PASSWORD=.*/DB_ROOT_PASSWORD=wrongPassword1/" .env
+          started=$SECONDS
+          if out=$(./docker db-list 2>&1); then echo "::error::db-list worked with a wrong password"; exit 1; fi
+          mv .env.good .env
+          grep -q 'MariaDB refuses the root password from' <<< "$out" || { echo "::error::${out}"; exit 1; }
+          [ $((SECONDS - started)) -lt 20 ] || { echo "::error::the refusal took $((SECONDS - started)) s"; exit 1; }
+          ./docker db-list >/dev/null
+
+      # Traefik skips containers that are not healthy yet, hence the retries.
+      - name: Route hub services through Traefik (HTTP and HTTPS)
+        run: |
+          for host in mail.localhost pma.localhost; do
+            curl -fsS --retry 15 --retry-delay 2 --retry-all-errors -o /dev/null \
+              -H "Host: ${host}" http://127.0.0.1/
+            curl -fsS --retry 15 --retry-delay 2 --retry-all-errors -o /dev/null \
+              --cacert certs/ca.crt --resolve "${host}:443:127.0.0.1" "https://${host}/"
+            echo "${host} OK"
+          done
+
+      # Mailpit drops a renamed setting without an error. Without its database setting everything
+      # looks fine until the container is recreated, and then all the mail is gone. The login
+      # goes over a connection without TLS, as apps with a production-like MAILER_DSN send it.
+      - name: Mailpit accepts mail, also with a login, and keeps it when its container is recreated
+        run: |
+          printf '%s\n' \
+            'import smtplib' \
+            'for login in (False, True):' \
+            '    with smtplib.SMTP("127.0.0.1", 1025, timeout=20) as smtp:' \
+            '        if login: smtp.login("app", "any p@ss")' \
+            '        smtp.sendmail("ci@example.test", ["dev@example.test"], f"Subject: ci-mail login={login}\r\n\r\ntest")' \
+            | python3 -
+          both_listed() {
+            curl -fsS --retry 15 --retry-delay 2 --retry-all-errors --cacert certs/ca.crt \
+              --resolve mail.localhost:443:127.0.0.1 https://mail.localhost/api/v1/messages > mail.json
+            for login in False True; do
+              grep -q "ci-mail login=$login" mail.json || { echo "::error::mail sent with login=$login is not in Mailpit $1"; exit 1; }
+            done
+          }
+          both_listed "after sending"
+          before=$(docker inspect -f '{{.Id}}' dockermaster_mailpit)
+          docker compose up -d --force-recreate --wait mailpit
+          [ "$(docker inspect -f '{{.Id}}' dockermaster_mailpit)" != "$before" ]
+          both_listed "after its container was recreated"
+          rm mail.json
+
+      # The Docker socket gives full API access. The proxy should let Traefik's reads through
+      # and refuse anything that creates or modifies containers.
+      - name: Socket proxy allows reads and refuses writes
+        run: |
+          probe() { docker run --rm --network dockermaster_socket curlimages/curl:latest -s -o /dev/null -w '%{http_code}' "$@"; }
+          [ "$(probe http://socket-proxy:2375/containers/json)" = "200" ]
+          [ "$(probe -X POST -H 'Content-Type: application/json' -d '{"Image":"busybox"}' http://socket-proxy:2375/containers/create)" = "403" ]
+
+      - name: Create, dump and drop a project database
+        run: |
+          ./docker db-create ci_smoke
+          # A password with special characters must end up URL-encoded in DATABASE_URL.
+          ./docker db-create ci_smoke 'p@ss:w/o#r%d' | grep -q 'ci_smoke:p%40ss%3Aw%2Fo%23r%25d@127.0.0.1'
+          # The database gets utf8mb4_unicode_ci, as production databases usually are, not
+          # MariaDB 11.8's uca1400 default; running db-create again also fixes a database made
+          # by an older version.
+          root_pwd="$CI_ROOT_PASSWORD"
+          collation() { docker exec -e MYSQL_PWD="$root_pwd" dockermaster_mariadb mariadb -uroot -N -e "SELECT DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '$1'"; }
+          [ "$(collation ci_smoke)" = utf8mb4_unicode_ci ]
+          docker exec -e MYSQL_PWD="$root_pwd" dockermaster_mariadb mariadb -uroot -e 'ALTER DATABASE ci_smoke COLLATE utf8mb4_uca1400_ai_ci'
+          ./docker db-create ci_smoke >/dev/null
+          [ "$(collation ci_smoke)" = utf8mb4_unicode_ci ]
+          ./docker db-dump ci_smoke ci_smoke.sql.gz
+          ./docker db-import ci_smoke ci_smoke.sql.gz
+          # A dump that fails halfway (a view on a dropped table) leaves the earlier file of the
+          # same name as it was, and no partial file next to it.
+          cp ci_smoke.sql.gz ci_smoke.before.gz
+          docker exec -e MYSQL_PWD="$root_pwd" dockermaster_mariadb mariadb -uroot ci_smoke -e 'CREATE TABLE gone (id INT); CREATE VIEW broken AS SELECT * FROM gone; DROP TABLE gone;'
+          if ./docker db-dump ci_smoke ci_smoke.sql.gz; then echo "::error::db-dump reported success for a broken view"; exit 1; fi
+          cmp ci_smoke.sql.gz ci_smoke.before.gz
+          if compgen -G '.part.*.ci_smoke.sql.gz' >/dev/null; then echo "::error::db-dump left a partial file"; exit 1; fi
+          docker exec -e MYSQL_PWD="$root_pwd" dockermaster_mariadb mariadb -uroot ci_smoke -e 'DROP VIEW broken;'
+          # A target that is not a regular file (here a named pipe) is refused and left as it is.
+          mkfifo ci_pipe
+          if ./docker db-dump ci_smoke ci_pipe; then echo "::error::db-dump replaced a named pipe"; exit 1; fi
+          [ -p ci_pipe ]
+          # A directory given as the target is refused, and nothing is written into it.
+          mkdir dumps
+          if ./docker db-dump ci_smoke dumps; then echo "::error::db-dump accepted a directory as the target"; exit 1; fi
+          [ -z "$(ls -A dumps)" ]
+          ./docker db-dump ci_smoke ci_smoke.sql
+          grep -q 'Dump completed' ci_smoke.sql
+          # A new dump gets the mode any new file gets, and no temporary file is left.
+          [ "$(stat -c %a ci_smoke.sql)" = "$(touch ci_mode && stat -c %a ci_mode)" ]
+          if compgen -G '.part.*.ci_smoke.sql' >/dev/null; then echo "::error::db-dump left a temporary file"; exit 1; fi
+          # A target name close to the 255-byte limit, and one with X's in it (what mktemp takes
+          # for its random part), are written all the same.
+          long="$(printf 'a%.0s' $(seq 1 246)).sql"
+          ./docker db-dump ci_smoke "$long"
+          grep -q 'Dump completed' "$long"
+          ./docker db-dump ci_smoke ci_XXXX.sql
+          grep -q 'Dump completed' ci_XXXX.sql
+          if compgen -G '.part.*' >/dev/null; then echo "::error::db-dump left a temporary file"; exit 1; fi
+          # The long name does not fit into the temporary name, which then carries a checksum of
+          # it. A partial file of that shape is a leftover of this target too, and is removed.
+          tag="$(printf '%s' "$long" | cksum)"
+          tag="$(printf '%010d' "${tag%% *}")"
+          echo partial > ".part.${tag}.abcdef"
+          ./docker db-dump ci_smoke "$long"
+          [ ! -e ".part.${tag}.abcdef" ]
+          # A partial file left by a run that was killed outright is removed by the next dump to
+          # the same target; a file of another target and a symlink of that name are not touched.
+          echo partial > .part.abcdef.ci_smoke.sql
+          echo other > .part.abcdef.ci_other.sql
+          ln -s ci_mode .part.ghijkl.ci_smoke.sql
+          ./docker db-dump ci_smoke ci_smoke.sql
+          [ ! -e .part.abcdef.ci_smoke.sql ]
+          [ -L .part.ghijkl.ci_smoke.sql ]
+          [ -f .part.abcdef.ci_other.sql ]
+          [ -f ci_mode ]
+          rm .part.ghijkl.ci_smoke.sql .part.abcdef.ci_other.sql
+          # A temporary file that a running dump still holds its lock on is not a leftover: it
+          # stays until the lock is gone.
+          echo live > .part.mnopqr.ci_smoke.sql
+          exec 9>>.part.mnopqr.ci_smoke.sql
+          flock -n 9
+          ./docker db-dump ci_smoke ci_smoke.sql
+          [ -f .part.mnopqr.ci_smoke.sql ]
+          exec 9>&-
+          ./docker db-dump ci_smoke ci_smoke.sql
+          [ ! -e .part.mnopqr.ci_smoke.sql ]
+          # Dumps to one target that run at the same time do not take each other's temporary
+          # file for a leftover: all of them end well and nothing is left behind.
+          pids=""
+          for _ in 1 2 3 4 5 6; do ./docker db-dump ci_smoke ci_smoke.sql >/dev/null & pids="$pids $!"; done
+          for pid in $pids; do wait "$pid" || { echo "::error::one of the concurrent dumps failed"; exit 1; }; done
+          grep -q 'Dump completed' ci_smoke.sql
+          if compgen -G '.part.*' >/dev/null; then echo "::error::concurrent dumps left a temporary file"; exit 1; fi
+          # A signal sent to the script alone (kill, a timeout) stops a running dump at once, and
+          # the earlier file stays. Another session holds a table lock, so the dump is certain to
+          # be still waiting when the signal arrives, whatever the speed of the runner.
+          cp ci_smoke.sql ci_smoke.kept
+          docker exec -e MYSQL_PWD="$root_pwd" dockermaster_mariadb mariadb -uroot ci_smoke -e 'CREATE TABLE held (id INT); LOCK TABLES held WRITE; SELECT SLEEP(15);' >/dev/null &
+          locker=$!
+          sleep 2
+          ./docker db-dump ci_smoke ci_smoke.sql &
+          dump=$!
+          sleep 3
+          started=$SECONDS
+          kill -TERM "$dump"
+          code=0; wait "$dump" || code=$?
+          [ "$code" = 143 ] || { echo "::error::a killed db-dump ended with code ${code}"; exit 1; }
+          [ $((SECONDS - started)) -lt 8 ] || { echo "::error::db-dump took $((SECONDS - started)) s to stop"; exit 1; }
+          cmp ci_smoke.sql ci_smoke.kept
+          if compgen -G '.part.*' >/dev/null; then echo "::error::a killed db-dump left a temporary file"; exit 1; fi
+          wait "$locker"
+          docker exec -e MYSQL_PWD="$root_pwd" dockermaster_mariadb mariadb -uroot ci_smoke -e 'DROP TABLE held;'
+          # A dump over an existing file keeps its mode, and a symlink stays a symlink.
+          chmod 600 ci_smoke.sql
+          : > ci_smoke.sql
+          ln -s ci_smoke.sql ci_link.sql
+          ./docker db-dump ci_smoke ci_link.sql
+          [ -L ci_link.sql ]
+          [ "$(stat -c %a ci_smoke.sql)" = 600 ]
+          grep -q 'Dump completed' ci_smoke.sql
+          ./docker db-list | grep -q ci_smoke
+          # The account reaches its own <name>_* databases: a test suite can create <name>_test.
+          ./docker db-create ci_pre ciPrePass1
+          docker exec -e MYSQL_PWD=ciPrePass1 dockermaster_mariadb mariadb -uci_pre -e 'CREATE DATABASE ci_pre_test; DROP DATABASE ci_pre_test;'
+          # The account may name such a database anything, an escape sequence and a newline
+          # included: db-list shows control characters as question marks, on one row.
+          odd="CONCAT('ci_pre_', CHAR(27), '[31m', CHAR(10), CONVERT(UNHEX('C29B') USING utf8mb4), 'x')"
+          docker exec -e MYSQL_PWD=ciPrePass1 dockermaster_mariadb mariadb -uci_pre -e "EXECUTE IMMEDIATE CONCAT('CREATE DATABASE \`', ${odd}, '\`')"
+          [ "$(docker exec -e MYSQL_PWD="$root_pwd" dockermaster_mariadb mariadb -uroot -N -e "SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ${odd}")" = 1 ]
+          list=$(./docker db-list)
+          if LC_ALL=C grep -qE $'[\x01-\x08\x0b-\x1f\x7f]|\xc2\x9b' <<< "$list"; then echo "::error::db-list printed control characters from a database name"; exit 1; fi
+          grep -qF 'ci_pre_?[31m??x' <<< "$list" || { echo "::error::db-list does not show the database with control characters in its name: ${list}"; exit 1; }
+          docker exec -e MYSQL_PWD=ciPrePass1 dockermaster_mariadb mariadb -uci_pre -e "EXECUTE IMMEDIATE CONCAT('DROP DATABASE \`', ${odd}, '\`')"
+          # openssl makes the password of a new account, and nothing else here: without it
+          # db-create refuses a new project before it creates anything, unless a password is given.
+          if out=$(PATH=/tmp/no-openssl ./docker db-create ci_nossl 2>&1); then echo "::error::db-create made up a password without openssl"; exit 1; fi
+          grep -q 'The openssl command was not found' < <(sed 's/\x1b\[[0-9;]*m//g' <<< "$out") || { echo "::error::db-create without openssl: ${out}"; exit 1; }
+          [ -z "$(collation ci_nossl)" ] || { echo "::error::the refused db-create made the database"; exit 1; }
+          PATH=/tmp/no-openssl ./docker db-create ci_nossl ciNoSsl1 | grep -q 'ci_nossl:ciNoSsl1@127.0.0.1'
+          PATH=/tmp/no-openssl ./docker db-create ci_nossl | grep -q 'bez zmian'
+          echo y | ./docker db-drop ci_nossl
+          # root (the administrator) and names whose <name>_* covers a system schema are not projects;
+          # the refusal message is checked, so another failure cannot pass for it.
+          refused() { local out; if out=$("$@" 2>&1 </dev/null); then echo "::error::accepted: $*"; exit 1; fi
+                      sed 's/\x1b\[[0-9;]*m//g' <<< "$out" | grep -qE 'konto administratora|bazy systemowej' || { echo "::error::$*: $out"; exit 1; }; }
+          for name in root performance information; do refused ./docker db-create "$name" x; done
+          refused ./docker db-drop root
+          # db-drop accepts performance: that is how an account of that name from an older version goes.
+          docker exec -e MYSQL_PWD="$root_pwd" dockermaster_mariadb mariadb -uroot -e "CREATE USER 'performance'@'%' IDENTIFIED BY 'x';"
+          echo y | ./docker db-drop performance >/dev/null
+          [ "$(docker exec -e MYSQL_PWD="$root_pwd" dockermaster_mariadb mariadb -uroot -N -e "SELECT COUNT(*) FROM mysql.user WHERE user = 'performance'")" = 0 ]
+          echo y | ./docker db-drop ci_pre
+          echo y | ./docker db-drop ci_smoke
+          # Not `! command`: negation is exempt from errexit, so the step would always pass.
+          if ./docker db-list | grep -q ci_smoke; then
+            echo "::error::baza ci_smoke istnieje mimo db-drop"
+            exit 1
+          fi
+
+      - name: Route a host application
+        run: |
+          mkdir -p /tmp/hostapp && echo "host-app-ok" > /tmp/hostapp/index.html
+          python3 -m http.server 8999 --directory /tmp/hostapp &
+          # The route records the directory it was added from; autostart.sh finds the project by it.
+          (cd /tmp/hostapp && "$GITHUB_WORKSPACE/docker" route-add ci.sf.localhost 8999)
+          grep -qx '# Directory: /tmp/hostapp' traefik/dynamic/route-ci.sf.localhost.yml
+          curl -fsS --retry 15 --retry-delay 2 --retry-all-errors \
+            --cacert certs/ca.crt --resolve ci.sf.localhost:443:127.0.0.1 \
+            https://ci.sf.localhost/ | grep -q host-app-ok
+          ./docker route-remove ci.sf.localhost
+          # Hub service names are reserved.
+          if ./docker route-add pma.localhost 8999; then
+            echo "::error::route-add przyjął zastrzeżoną domenę pma.localhost"
+            exit 1
+          fi
+          # A name with an underscore or a capital letter is refused with the rule itself, not
+          # with "must end with .localhost", which such a name does.
+          for bad in my_app.localhost MyApp.localhost; do
+            if out="$(./docker route-add "$bad" 8999 2>&1)"; then echo "::error::route-add accepted $bad"; exit 1; fi
+            grep -q 'lowercase letters, digits and hyphens' <<<"$out"
+            if out="$(./docker cert-add "$bad" 2>&1)"; then echo "::error::cert-add accepted $bad"; exit 1; fi
+            grep -q 'lowercase letters, digits and hyphens' <<<"$out"
+          done
+
+      # stop should stop the project container and start should resume it — but only one
+      # that stop itself stopped: a project shut down manually stays down.
+      # Hub containers are identified by the IDs we ask Compose for.
+      # dockermaster_lookalike impersonates the hub by name, ci_forged by the Compose
+      # project label, and ci_orphan has the full set of Compose labels, so Compose
+      # sees it as an orphaned hub service — all three are project containers
+      # like any other. ci_orphan also guards start: compose up --remove-orphans
+      # would delete it before start had the chance to resume it.
+      - name: Stop and start take project containers along
+        run: |
+          running() { docker inspect -f '{{.State.Running}}' "$1"; }
+          docker run -d --name ci_project --network devnet traefik/whoami:latest
+          docker run -d --name dockermaster_lookalike --network devnet traefik/whoami:latest
+          docker run -d --name ci_forged --network devnet \
+            --label com.docker.compose.project=dockermaster traefik/whoami:latest
+          docker run -d --name ci_orphan --network devnet \
+            --label com.docker.compose.project=dockermaster \
+            --label com.docker.compose.service=ghost \
+            --label com.docker.compose.oneoff=False \
+            --label com.docker.compose.container-number=1 \
+            --label com.docker.compose.config-hash=ci traefik/whoami:latest
+          if ! docker compose ps -aq --no-trunc | grep -qx "$(docker inspect -f '{{.Id}}' ci_orphan)"; then
+            echo "::error::Compose nie widzi ci_orphan jako osieroconego kontenera — test niczego nie sprawdza"
+            exit 1
+          fi
+          docker run -d --name ci_manual --network devnet traefik/whoami:latest
+          docker stop ci_manual
+          ./docker stop
+          [ "$(running ci_project)" = "false" ]
+          for name in dockermaster_lookalike ci_forged ci_orphan; do
+            [ "$(running "$name")" = "false" ]
+          done
+          ./docker start
+          [ "$(running ci_project)" = "true" ]
+          for name in dockermaster_lookalike ci_forged ci_orphan; do
+            [ "$(running "$name")" = "true" ]
+          done
+          [ "$(running ci_manual)" = "false" ]
+          docker rm -f dockermaster_lookalike ci_forged ci_orphan ci_manual
+
+      # Hub 1.x leaves behind web and redis service containers that would hold ports
+      # 80/443 — start should remove them. Only them: a container with the same labels
+      # but on the devnet network is a project, and one created from another directory is someone
+      # else's Compose project with the same name — both must survive.
+      - name: start removes leftover 1.x containers and nothing else
+        run: |
+          legacy() {
+            docker "$1" --name "$2" "${@:4}" \
+              --label com.docker.compose.project=dockermaster \
+              --label com.docker.compose.project.working_dir="${WORKING_DIR:-$PWD}" \
+              --label com.docker.compose.service="$3" \
+              --label com.docker.compose.oneoff=False \
+              --label com.docker.compose.container-number=1 \
+              --label com.docker.compose.config-hash=ci traefik/whoami:latest
+          }
+          legacy run ci_legacy_web web -d
+          legacy create ci_legacy_redis redis
+          legacy run ci_web_project web -d --network devnet
+          WORKING_DIR=/srv/another-dockermaster legacy run ci_foreign_web web -d
+          ./docker stop
+          ./docker start
+          for name in ci_legacy_web ci_legacy_redis; do
+            if docker container inspect "$name" >/dev/null 2>&1; then
+              echo "::error::./docker start zostawił kontener $name po hubie 1.x"
+              exit 1
+            fi
+          done
+          [ "$(docker inspect -f '{{.State.Running}}' ci_web_project)" = "true" ]
+          [ "$(docker inspect -f '{{.State.Running}}' ci_foreign_web)" = "true" ]
+          docker rm -f ci_web_project ci_foreign_web
+
+      # The list stores the ID, not just the name: a container removed and recreated
+      # under the same name is a different container, and start must not start it.
+      - name: A container recreated under the same name is not resumed
+        run: |
+          ./docker stop
+          docker rm ci_project
+          docker create --name ci_project --network devnet traefik/whoami:latest
+          ./docker start
+          [ "$(docker inspect -f '{{.State.Running}}' ci_project)" = "false" ]
+          [ ! -e .stopped-projects ]
+          docker rm -f ci_project
+
+      # When the hub containers cannot be determined, or project containers cannot be listed
+      # or stopped, stop should refuse and leave the hub running. The fake docker breaks the
+      # calls whose arguments match the given pattern — exactly the call under test, because
+      # stop first checks the tools (docker compose version) and the hub's project name (docker
+      # ps -a by container name), and failing there would end it before the code under test.
+      # The message says which refusal it was.
+      - name: stop refuses to take the hub down when project containers cannot be stopped
+        run: |
+          mkdir -p /tmp/docker-shim
+          REAL_DOCKER="$(command -v docker)"
+          printf '#!/bin/bash\nif [ -n "${FAIL_DOCKER_RE:-}" ] && [[ "$*" =~ $FAIL_DOCKER_RE ]]; then echo "error during connect: lookup docker.invalid: no such host" >&2; exit 1; fi\nexec %s "$@"\n' "$REAL_DOCKER" > /tmp/docker-shim/docker
+          chmod +x /tmp/docker-shim/docker
+          docker run -d --name ci_project --network devnet traefik/whoami:latest
+          # Finding the hub's containers, listing the project containers, stopping them.
+          for failing in '^compose config' '^ps .*network=' '^stop '; do
+            if out=$(FAIL_DOCKER_RE="$failing" PATH="/tmp/docker-shim:$PATH" ./docker stop 2>&1); then
+              echo "::error::./docker stop zgłosił sukces mimo awarii 'docker $failing'"
+              exit 1
+            fi
+            grep -q 'Nie udało się zatrzymać kontenerów projektów' <<< "$out" || { echo "::error::stop failed for another reason with 'docker $failing' broken: ${out}"; exit 1; }
+            [ "$(docker inspect -f '{{.State.Running}}' dockermaster_mariadb)" = "true" ]
+            [ "$failing" = "^stop " ] || [ "$(docker inspect -f '{{.State.Running}}' ci_project)" = "true" ]
+          done
+          # The project name itself cannot be checked: nothing is stopped either.
+          if out=$(FAIL_DOCKER_RE='^ps -a ' PATH="/tmp/docker-shim:$PATH" ./docker stop 2>&1); then
+            echo "::error::./docker stop went on without knowing whose hub this is"
+            exit 1
+          fi
+          grep -q 'Could not check which Compose project' <<< "$out" || { echo "::error::stop failed for another reason with the project check broken: ${out}"; exit 1; }
+          [ "$(docker inspect -f '{{.State.Running}}' dockermaster_mariadb)" = "true" ]
+          [ "$(docker inspect -f '{{.State.Running}}' ci_project)" = "true" ]
+          docker rm -f ci_project
+          rm -f .stopped-projects
+
+      # When it cannot even be checked whether a container exists, the entry must stay on
+      # the list — crossing it off would leave the project stopped without a trace. The next
+      # start, with a working docker again, should resume it. The fake reports a connection
+      # error ("no such host"), which must not be mistaken for "No such container".
+      - name: An entry survives a failed inspection and is resumed by the next start
+        run: |
+          docker run -d --name ci_project --network devnet traefik/whoami:latest
+          ./docker stop
+          if FAIL_DOCKER_RE='^container inspect ' PATH="/tmp/docker-shim:$PATH" ./docker start; then
+            echo "::error::./docker start zgłosił sukces, choć nie mógł sprawdzić kontenera"
+            exit 1
+          fi
+          [ "$(cut -f2 .stopped-projects)" = "ci_project" ]
+          ./docker start
+          [ "$(docker inspect -f '{{.State.Running}}' ci_project)" = "true" ]
+          [ ! -e .stopped-projects ]
+          docker rm -f ci_project
+
+      # Docker does not keep a container with restart: always stopped across its own
+      # restart, so stop should warn about it — and only about it. A container started
+      # with --rm is removed by Docker when stopped: stop should say so and not add
+      # it to the list, since start would have nothing to resume.
+      - name: stop warns about restart always and reports auto-removed containers
+        run: |
+          docker run -d --name ci_always --network devnet --restart always traefik/whoami:latest
+          docker run -d --name ci_unless --network devnet --restart unless-stopped traefik/whoami:latest
+          docker run -d --rm --name ci_rm --network devnet traefik/whoami:latest
+          out=$(./docker stop 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          echo "$out" | grep -e '--rm' | grep -q 'ci_rm'
+          if cut -f2 .stopped-projects | grep -qx 'ci_rm'; then
+            echo "::error::kontener uruchomiony z --rm trafił na listę do wznowienia"
+            exit 1
+          fi
+          warning=$(echo "$out" | grep 'restart: always')
+          echo "$warning" | grep -q 'ci_always'
+          if echo "$warning" | grep -q 'ci_unless'; then
+            echo "::error::./docker stop ostrzega o kontenerze z restart: unless-stopped"
+            exit 1
+          fi
+          ./docker start
+          [ "$(docker inspect -f '{{.State.Running}}' ci_always)" = "true" ]
+          docker rm -f ci_always ci_unless
+
+      # A list that cannot be read must stay untouched: start must not delete it
+      # as "empty", and stop must not replace it with a new one — either way, projects
+      # waiting to be resumed would be lost. stop also refuses when no
+      # project is running and it would have nothing to add.
+      - name: An unreadable list is neither removed nor replaced
+        run: |
+          running() { docker inspect -f '{{.State.Running}}' "$1"; }
+          docker run -d --name ci_waiting --network devnet traefik/whoami:latest
+          ./docker stop
+          chmod 000 .stopped-projects
+          if ./docker start; then
+            echo "::error::./docker start zgłosił sukces, choć nie mógł odczytać listy"
+            exit 1
+          fi
+          [ -e .stopped-projects ]
+          [ "$(running ci_waiting)" = "false" ]
+          if ./docker stop; then
+            echo "::error::./docker stop zgłosił sukces, choć nie mógł odczytać listy (żaden projekt nie działał)"
+            exit 1
+          fi
+          [ "$(running dockermaster_mariadb)" = "true" ]
+          [ -e .stopped-projects ]
+          docker run -d --name ci_project --network devnet traefik/whoami:latest
+          if ./docker stop; then
+            echo "::error::./docker stop zgłosił sukces, choć nie mógł odczytać listy"
+            exit 1
+          fi
+          [ "$(running dockermaster_mariadb)" = "true" ]
+          [ "$(running ci_project)" = "true" ]
+          chmod 644 .stopped-projects
+          [ "$(cut -f2 .stopped-projects)" = "ci_waiting" ]
+          ./docker start
+          [ "$(running ci_waiting)" = "true" ]
+          [ ! -e .stopped-projects ]
+          docker rm -f ci_waiting ci_project
+
+      # A container that exists but does not come up (here: Traefik holds port 80) must
+      # stay on the list until the next start, and start must report a failure.
+      - name: A container that fails to resume is reported and kept on the list
+        run: |
+          docker create --name ci_fail --network devnet -p 127.0.0.1:80:80 traefik/whoami:latest
+          printf '%s\tci_fail\n%s\tgone-container\n' "$(docker inspect -f '{{.Id}}' ci_fail)" "0000000000000000" > .stopped-projects
+          if ./docker start; then
+            echo "::error::./docker start zgłosił sukces mimo niewznowionego kontenera"
+            exit 1
+          fi
+          [ "$(cut -f2 .stopped-projects)" = "ci_fail" ]
+          docker rm -f ci_fail
+          ./docker start
+          [ ! -e .stopped-projects ]
+
+      # At Windows startup the container process never starts: runc fails while mounting
+      # ("not a directory") because the directory from WSL does not exist yet. A mounted file
+      # that turned into a directory does the same — Docker records the error in State.Error
+      # and the failure time, while StartedAt keeps the value from the previous run.
+      - name: autostart restores only hub and devnet containers that failed to start
+        run: |
+          export HOME="$(mktemp -d)" DOCKERMASTER_AUTOSTART_VERIFY=3 DOCKERMASTER_AUTOSTART_SETTLE=0
+          tmp="${RUNNER_TEMP:-$(mktemp -d)}"
+          state() { docker inspect -f '{{.State.Status}}' "$1"; }
+          mountfail() {
+            local name=$1 cmd=$2 src="$tmp/$1/group"
+            shift 2
+            mkdir -p "${src%/*}"
+            printf 'root:x:0:\n' > "$src"
+            docker run -d --name "$name" "$@" -v "$src:/etc/group:ro" busybox sh -c "$cmd"
+            # It ran for longer than a failed start lasts — before a Windows restart, usually hours.
+            sleep 6
+            docker stop -t 1 "$name"
+            rm "$src"
+            mkdir "$src"
+            if docker start "$name" 2>/dev/null; then
+              echo "::error::$name wystartował mimo katalogu w miejscu pliku — test niczego nie sprawdza"
+              exit 1
+            fi
+            [ -n "$(docker inspect -f '{{.State.Error}}' "$name")" ]
+            rmdir "$src"
+            printf 'root:x:0:\n' > "$src"
+          }
+          mountfail ci_boot 'sleep 600' --network devnet --restart unless-stopped
+          mountfail ci_outside 'sleep 600' --restart unless-stopped
+          mountfail ci_norestart 'sleep 600' --network devnet --restart no
+          docker run -d --name ci_stopped --network devnet --restart unless-stopped busybox sleep 600
+          docker stop -t 1 ci_stopped
+          # It was running and exited with code 127 on docker stop — that is not a startup failure.
+          docker run -d --name ci_trapped --network devnet --restart unless-stopped busybox \
+            sh -c 'trap "exit 127" TERM; sleep 600 & wait'
+          sleep 1
+          docker stop -t 5 ci_trapped
+          [ "$(docker inspect -f '{{.State.ExitCode}}' ci_trapped)" = 127 ]
+          traefik_started=$(docker inspect -f '{{.State.StartedAt}}' dockermaster_traefik)
+          # With Compose variables of another project in the environment: the watcher inherits them
+          # from the shell that started it, and must still find the hub's own containers.
+          COMPOSE_PROJECT_NAME=ci_other COMPOSE_FILE=/nonexistent/compose.yml ./autostart.sh --force
+          [ "$(state ci_boot)" = "running" ]
+          for name in ci_outside ci_stopped ci_norestart ci_trapped; do
+            [ "$(state "$name")" = "exited" ] || { echo "::error::autostart ruszył $name"; exit 1; }
+          done
+          grep -q 'Uruchomiono ci_boot\.' "$HOME/.local/state/dockermaster/autostart.log"
+          [ -s "$HOME/.local/state/dockermaster/autostart.boot" ]
+          # No hub container needed bringing up, so Traefik is not restarted.
+          [ "$(docker inspect -f '{{.State.StartedAt}}' dockermaster_traefik)" = "${traefik_started}" ]
+          # Watcher after the same system boot: nothing to do, so the log only gets its start
+          # line — it leaves the other containers alone and does not start the apps again.
+          # Only the script's own timestamped entries: raw stderr of a docker call that timeout
+          # interrupts is noise, not something the watcher did.
+          entries() { grep -c '^[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\} ' "$HOME/.local/state/dockermaster/autostart.log"; }
+          lines=$(entries)
+          DOCKERMASTER_AUTOSTART_POLL=1 timeout 5 ./autostart.sh || [ $? = 124 ]
+          [ "$(entries)" = $((lines + 1)) ]
+          grep -q 'Czuwanie: start' "$HOME/.local/state/dockermaster/autostart.log"
+          for name in ci_outside ci_stopped ci_norestart ci_trapped; do
+            [ "$(state "$name")" = "exited" ] || { echo "::error::czuwanie ruszyło $name"; exit 1; }
+          done
+          # A container left from a hub created under another Compose project name, next to running
+          # services of this one: it is not a project container to restore, and no Symfony app is
+          # started either, although the database runs — ./docker refuses such a hub as well.
+          docker rm -f dockermaster_mailpit
+          mountfail dockermaster_mailpit 'sleep 600' --network devnet --restart unless-stopped --label com.docker.compose.project=ci_other
+          mkdir -p "$HOME/mixed/bin"
+          touch "$HOME/mixed/bin/console"
+          printf '# Directory: %s\nhttp:\n  services:\n    ci-mixed:\n      loadBalancer:\n        servers:\n          - url: "http://host.docker.internal:8766"\n' "$HOME/mixed" > traefik/dynamic/route-ci-mixed.sf.localhost.yml
+          # Entries about the apps: about them in general ("Aplikacje Symfony: …") or about this one.
+          about_apps() { grep -c -e 'Aplikacje Symfony' -e 'ci-mixed' "$HOME/.local/state/dockermaster/autostart.log" || true; }
+          apps_before=$(about_apps)
+          if ./autostart.sh --force; then echo "::error::autostart reported success next to a hub container of another project"; exit 1; fi
+          [ "$(state dockermaster_mailpit)" = "exited" ] || { echo "::error::autostart restored a hub container of another project"; exit 1; }
+          grep -q 'The hub was created under the Compose project name ci_other, not dockermaster' "$HOME/.local/state/dockermaster/autostart.log"
+          [ "$(about_apps)" = "$apps_before" ] || { echo "::error::autostart went on to the Symfony apps next to a hub container of another project"; exit 1; }
+          rm -f traefik/dynamic/route-ci-mixed.sf.localhost.yml
+          docker rm -f dockermaster_mailpit
+          ./docker start >/dev/null
+          [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' dockermaster_mailpit)" = "dockermaster" ]
+          docker rm -f ci_boot ci_outside ci_stopped ci_norestart ci_trapped
+
+      - name: autostart counts a container that falls over again as a failure and retries later
+        run: |
+          export HOME="$(mktemp -d)" DOCKERMASTER_AUTOSTART_VERIFY=3 DOCKERMASTER_AUTOSTART_SETTLE=0
+          tmp="${RUNNER_TEMP:-$(mktemp -d)}"
+          marker="$HOME/.local/state/dockermaster/autostart.boot"
+          src="$tmp/ci_broken/group"
+          mkdir -p "${src%/*}"
+          printf 'root:x:0:\n' > "$src"
+          # The first run works; every later one exits immediately with code 3.
+          docker run -d --name ci_broken --network devnet --restart unless-stopped \
+            -v "$src:/etc/group:ro" busybox sh -c '[ -f /ran ] && exit 3; touch /ran; sleep 600'
+          sleep 6
+          docker stop -t 1 ci_broken
+          rm "$src"
+          mkdir "$src"
+          if docker start ci_broken 2>/dev/null; then echo "::error::ci_broken wystartował mimo katalogu w miejscu pliku"; exit 1; fi
+          rmdir "$src"
+          printf 'root:x:0:\n' > "$src"
+          if ./autostart.sh --force; then
+            echo "::error::autostart zgłosił sukces, choć ci_broken znowu padł"
+            exit 1
+          fi
+          [ ! -e "$marker" ]
+          grep -q 'ci_broken nie utrzymał się' "$HOME/.local/state/dockermaster/autostart.log"
+          docker rm -f ci_broken
+          # Without Compose, hub containers cannot be identified — an error, not "nothing to do".
+          mv docker-compose.yml docker-compose.yml.ci
+          if ./autostart.sh --force; then
+            mv docker-compose.yml.ci docker-compose.yml
+            echo "::error::autostart zgłosił sukces bez docker-compose.yml"
+            exit 1
+          fi
+          mv docker-compose.yml.ci docker-compose.yml
+          [ ! -e "$marker" ]
+          # The next attempt ends with the boot marker.
+          ./autostart.sh --force
+          [ -s "$marker" ]
+          # Docker busy with our containers (here: ci_settle started a moment ago): --force waits
+          # SETTLE seconds before its pass, so a container Docker fails meanwhile is restored.
+          # Without the wait the pass would run at once, before ci_settle broke, and miss it.
+          src="$tmp/ci_settle/group"
+          mkdir -p "${src%/*}"
+          printf 'root:x:0:\n' > "$src"
+          docker run -d --name ci_settle --network devnet --restart unless-stopped \
+            -v "$src:/etc/group:ro" busybox sleep 600
+          DOCKERMASTER_AUTOSTART_SETTLE=10 ./autostart.sh --force &
+          force=$!
+          sleep 1
+          docker stop -t 1 ci_settle
+          rm "$src"
+          mkdir "$src"
+          if docker start ci_settle 2>/dev/null; then echo "::error::ci_settle started despite a directory in place of the file"; exit 1; fi
+          rmdir "$src"
+          printf 'root:x:0:\n' > "$src"
+          wait "$force"
+          [ "$(docker inspect -f '{{.State.Status}}' ci_settle)" = running ]
+          docker rm -f ci_settle
+          # Rotation renames the log at 1000 lines; no entry is lost.
+          log="$HOME/.local/state/dockermaster/autostart.log"
+          seq 1 1001 | sed 's/^/2026-01-01 00:00:00 old /' > "$log"
+          ./autostart.sh --force
+          [ "$(grep -c . "$log.1")" = 1001 ]
+          grep -q 'nic do przywrócenia' "$log"
+
+      # Docker Desktop also restarts during the day (an update, "Restart"): containers then
+      # fail the same way as at Windows startup, and Docker does not resume them at all on its
+      # next start. The watcher should bring them up whenever they failed.
+      - name: autostart watcher restores containers that fail while it runs
+        run: |
+          export HOME="$(mktemp -d)" DOCKERMASTER_AUTOSTART_POLL=1 DOCKERMASTER_AUTOSTART_VERIFY=2 DOCKERMASTER_AUTOSTART_RETRY=4
+          tmp="${RUNNER_TEMP:-$(mktemp -d)}"
+          log="$HOME/.local/state/dockermaster/autostart.log"
+          state() { docker inspect -f '{{.State.Status}}' "$1"; }
+          mountfail() {
+            local name=$1 cmd=$2 src="$tmp/$1/group"
+            shift 2
+            mkdir -p "${src%/*}"
+            printf 'root:x:0:\n' > "$src"
+            docker run -d --name "$name" "$@" -v "$src:/etc/group:ro" busybox sh -c "$cmd"
+            sleep 2
+            docker stop -t 1 "$name"
+            rm "$src"
+            mkdir "$src"
+            if docker start "$name" 2>/dev/null; then
+              echo "::error::$name wystartował mimo katalogu w miejscu pliku — test niczego nie sprawdza"
+              exit 1
+            fi
+            rmdir "$src"
+            printf 'root:x:0:\n' > "$src"
+          }
+          # A container that failed at startup before the watcher began (e.g. in the morning,
+          # before a Windows restart) — the version with the "after system boot" condition missed it.
+          mountfail ci_early 'sleep 600' --network devnet --restart unless-stopped
+          ./autostart.sh &
+          watcher=$!
+          for i in $(seq 10); do grep -qs 'Czuwanie: start' "$log" && break; sleep 1; done
+          # A second watcher exits immediately — only one ever runs.
+          timeout 5 ./autostart.sh
+          # The log entry appears only after verification (VERIFY s after the start).
+          logged() { local i; for i in $(seq 30); do grep -q "$1" "$log" && return 0; sleep 1; done; echo "::error::brak w dzienniku: $1"; return 1; }
+          logged 'Uruchomiono ci_early\.'
+          [ "$(state ci_early)" = running ]
+          # A container that fails while the watcher is already running.
+          mountfail ci_late 'sleep 600' --network devnet --restart unless-stopped
+          logged 'Uruchomiono ci_late\.'
+          [ "$(state ci_late)" = running ]
+          # A container that cannot be started for a long time: the watcher retries every RETRY s, but
+          # the log shows a single failure — and once the cause is gone, it brings the container up.
+          src="$tmp/ci_dead/group"
+          mkdir -p "${src%/*}"
+          printf 'root:x:0:\n' > "$src"
+          docker run -d --name ci_dead --network devnet --restart unless-stopped \
+            -v "$src:/etc/group:ro" busybox sleep 600
+          sleep 2
+          docker stop -t 1 ci_dead
+          rm "$src"
+          mkdir "$src"
+          if docker start ci_dead 2>/dev/null; then echo "::error::ci_dead wystartował mimo katalogu w miejscu pliku"; exit 1; fi
+          sleep 14
+          [ "$(grep -c 'Nie udało się uruchomić ci_dead' "$log")" = 1 ]
+          [ "$(state ci_dead)" = exited ]
+          rmdir "$src"
+          printf 'root:x:0:\n' > "$src"
+          logged 'Uruchomiono ci_dead\.'
+          [ "$(state ci_dead)" = running ]
+          docker rm -f ci_dead
+          # A new script version (git pull): the watcher switches to it without a restart.
+          touch -d '+1 minute' autostart.sh
+          logged 'nowa wersja autostart.sh'
+          for i in $(seq 10); do [ "$(grep -c 'Czuwanie: start' "$log")" = 2 ] && break; sleep 1; done
+          [ "$(grep -c 'Czuwanie: start' "$log")" = 2 ]
+          # The hub stopped on purpose (./docker stop): a project that fails to start stays down —
+          # without the hub it has no database and no address. ./docker start brings the hub
+          # back, and then the watcher restores the project.
+          ./docker stop >/dev/null
+          mountfail ci_orphan 'sleep 600' --network devnet --restart unless-stopped
+          sleep 5
+          [ "$(state ci_orphan)" = exited ] || { echo "::error::the watcher restored a project while the hub was stopped"; exit 1; }
+          ./docker start >/dev/null
+          logged 'Uruchomiono ci_orphan\.'
+          [ "$(state ci_orphan)" = running ]
+          kill "$watcher"
+          wait "$watcher" 2>/dev/null || true
+          docker rm -f ci_early ci_late ci_orphan
+
+      # The runner has no Symfony CLI: the fake records the call, listens on the port like a
+      # real server and leaves a process in the background — had it inherited the script's lock,
+      # the second run would end silently. The "liar" app mimics Symfony CLI with a stale
+      # *.pid file: it reports a start and launches nothing.
+      - name: autostart starts Symfony apps recorded in hub routes
+        run: |
+          export HOME="$(mktemp -d)" DOCKERMASTER_AUTOSTART_VERIFY=1 DOCKERMASTER_AUTOSTART_SETTLE=0
+          export XDG_CONFIG_HOME="$HOME/.config"
+          log="$HOME/.local/state/dockermaster/autostart.log"
+          bin="$HOME/.local/bin"
+          var="$XDG_CONFIG_HOME/symfony-cli/var"
+          mkdir -p "$bin" "$HOME/app/bin" "$HOME/liar/bin" "$HOME/notsymfony" "$HOME/other" "$HOME/fake" "$var/h"
+          touch "$HOME/app/bin/console" "$HOME/liar/bin/console"
+          printf '%s\n' '#!/bin/sh' \
+            'echo "$*" >> "$HOME/symfony-calls"' \
+            'case " $* " in *" --dir=$HOME/liar "*) exit 0 ;; esac' \
+            'port=$(printf "%s\n" "$@" | sed -n "s/^--port=//p")' \
+            'python3 -m http.server "$port" --bind 127.0.0.1 >/dev/null 2>&1 &' \
+            'sleep 3001 &' > "$bin/symfony"
+          chmod +x "$bin/symfony"
+          # Symfony CLI *.pid files: only a file whose process is alive and is what the file claims
+          # is kept. The fake `symfony` is a script, not a copy of sleep: coreutils can be a
+          # multi-call binary that refuses to run under another name; a script's process name
+          # (comm) is its file name, and its arguments are visible in the command line.
+          printf '%s\n' '#!/bin/sh' 'while :; do sleep 1; done' > "$HOME/fake/symfony"
+          chmod +x "$HOME/fake/symfony"
+          mkdir -p "$HOME/sub/public" "$HOME/console"
+          (cd "$HOME" && exec "$HOME/fake/symfony" server:start --dir="$HOME/other") &
+          live=$!
+          (cd "$HOME/sub/public" && exec "$HOME/fake/symfony" serve) &
+          livesub=$!
+          (cd "$HOME" && exec "$HOME/fake/symfony" server:start --dir="$HOME/other") &
+          wrongdir=$!
+          # The word "serve" as a task argument, not a subcommand — this is not a server.
+          (cd "$HOME/console" && exec "$HOME/fake/symfony" console app:task serve) &
+          notserver=$!
+          sleep 3003 &
+          reused=$!
+          dead=2147480000
+          if kill -0 "$dead" 2>/dev/null; then
+            echo "::error::PID $dead żyje — fikstura „martwego” procesu niczego nie sprawdza"
+            exit 1
+          fi
+          sleep 1
+          # Server: --dir outside the working directory, start from a subdirectory, the same process
+          # for another project, `symfony console` rather than a server, a live foreign process.
+          printf '{"dir":"%s","pid":%s,"args":null}' "$HOME/other" "$live" > "$var/live.pid"
+          printf '{"dir":"%s","pid":%s,"args":null}' "$HOME/sub" "$livesub" > "$var/livesub.pid"
+          printf '{"dir":"%s","pid":%s,"args":null}' "$HOME/liar" "$wrongdir" > "$var/wrongdir.pid"
+          printf '{"dir":"%s","pid":%s,"args":null}' "$HOME/console" "$notserver" > "$var/notserver.pid"
+          printf '{"dir":"%s","pid":%s,"args":null}' "$HOME/liar" "$reused" > "$var/reused.pid"
+          printf '{"dir":"%s","pid":%s,"args":null}' "$HOME/app" "$dead" > "$var/dead.pid"
+          printf '{"pid":%s}' "$dead" > "$var/nodir.pid"
+          printf '{"pid":%s,"args":["/usr/bin/php8.4","-S"]}' "$dead" > "$var/h/worker-nodir.pid"
+          # Helper processes: exact command line, a different path to the program itself, dead,
+          # alive but with a different command line.
+          printf '{"dir":"%s","pid":%s,"args":["sleep","3003"]}' "$HOME/other" "$reused" > "$var/h/worker-live.pid"
+          printf '{"dir":"%s","pid":%s,"args":["/opt/bin/sleep","3003"]}' "$HOME/other" "$reused" > "$var/h/worker-argv0.pid"
+          printf '{"dir":"%s","pid":%s,"args":["/usr/bin/php8.4","-S"]}' "$HOME/app" "$dead" > "$var/h/worker-dead.pid"
+          printf '{"dir":"%s","pid":%s,"args":["/usr/bin/php8.4","-S"]}' "$HOME/app" "$reused" > "$var/h/worker-reused.pid"
+          echo 'not json' > "$var/foreign.pid"
+          # A foreign format is kept even if it points to a live process: the PID as a string,
+          # a non-string directory. "a-…" sorts first and must not stop the rest being cleaned up.
+          printf '{"dir":"%s","pid":"%s","args":null}' "$HOME/liar" "$reused" > "$var/strpid.pid"
+          printf '{"dir":123,"pid":%s,"args":null}' "$reused" > "$var/a-baddir.pid"
+          (cd "$HOME/app" && "$GITHUB_WORKSPACE/docker" route-add ciapp.sf.localhost 18091)
+          # Routes added before 2.4.0 carry the "# Katalog:" marker; autostart still reads it.
+          sed -i 's/^# Directory: /# Katalog: /' traefik/dynamic/route-ciapp.sf.localhost.yml
+          (cd "$HOME/notsymfony" && "$GITHUB_WORKSPACE/docker" route-add cinope.sf.localhost 18092)
+          # Port already taken: something is running there, so we do not start the server.
+          (cd "$HOME/app" && "$GITHUB_WORKSPACE/docker" route-add cibusy.sf.localhost 18093)
+          python3 -m http.server 18093 --bind 127.0.0.1 --directory "$HOME" >/dev/null 2>&1 &
+          busy=$!
+          sleep 1
+          # AUTOSTART_SYMFONY: every way .env may spell it. Anything that is not clearly "on" is off.
+          cp .env "$HOME/env.keep"
+          eval "$(sed -n '/^symfony_apps_on() {$/,/^}$/p' autostart.sh)"
+          mkdir "$HOME/spelling"
+          reads_as() {
+            local got=off
+            printf "$2" > "$HOME/spelling/.env"
+            if (cd "$HOME/spelling" && symfony_apps_on); then got=on; fi
+            [ "$got" = "$1" ] || { echo "::error::autostart reads this .env as $got, not $1: $2"; exit 1; }
+          }
+          for line in 'TZ=UTC\n' 'AUTOSTART_SYMFONY=\n' 'AUTOSTART_SYMFONY=on' 'AUTOSTART_SYMFONY=ON # note\n' \
+                      "AUTOSTART_SYMFONY='on'\n" 'AUTOSTART_SYMFONY=1\r\n' 'AUTOSTART_SYMFONY=yes\n' 'AUTOSTART_SYMFONY="true"\n' \
+                      'AUTOSTART_SYMFONY="" # note\n' "AUTOSTART_SYMFONY=' on '\n" \
+                      'AUTOSTART_SYMFONY= # note\n' 'AUTOSTART_SYMFONY="on" # "off" \263\n' \
+                      '#AUTOSTART_SYMFONY=off\n' 'MY_AUTOSTART_SYMFONY=off\n' 'AUTOSTART_SYMFONY_X=off\n' ' # AUTOSTART_SYMFONY=off\n' \
+                      'AUTOSTART_SYMFONY = on\n' 'AUTOSTART_SYMFONY=off\nAUTOSTART_SYMFONY=on\n'; do
+            reads_as on "$line"
+          done
+          for line in 'AUTOSTART_SYMFONY=off\n' 'AUTOSTART_SYMFONY=off' 'AUTOSTART_SYMFONY=Off # note\n' "AUTOSTART_SYMFONY='off'\t# note\n" \
+                      'AUTOSTART_SYMFONY="off"\r\n' ' \texport AUTOSTART_SYMFONY=off\n' 'AUTOSTART_SYMFONY=0\n' 'AUTOSTART_SYMFONY=never\n' \
+                      'AUTOSTART_SYMFONY=" off"\n' 'AUTOSTART_SYMFONY= off\n' 'AUTOSTART_SYMFONY="of f"\n' \
+                      'AUTOSTART_SYMFONY="on off"\n' 'AUTOSTART_SYMFONY=on off\n' 'AUTOSTART_SYMFONY="#off"\n' \
+                      "AUTOSTART_SYMFONY='# off'\n" 'AUTOSTART_SYMFONY=#off\n' 'AUTOSTART_SYMFONY="off" # on\n' \
+                      'AUTOSTART_SYMFONY==on\n' 'AUTOSTART_SYMFONY = = on\n' 'AUTOSTART_SYMFONY=:\n' 'AUTOSTART_SYMFONY="=on"\n' \
+                      'TZ=UTC\n\377\376A\0U\0T\0O\0S\0T\0A\0R\0T\0_\0S\0Y\0M\0F\0O\0N\0Y\0=\0o\0f\0f\0\r\0\n\0' \
+                      'AUTOSTART_SYMFONY = off\n' 'AUTOSTART_SYMFONY: off\n' '\357\273\277AUTOSTART_SYMFONY=off\n' \
+                      'AUTOSTART_SYMFONY=on\nAUTOSTART_SYMFONY=off\n'; do
+            reads_as off "$line"
+          done
+          chmod 000 "$HOME/spelling/.env"
+          code=0; (cd "$HOME/spelling" && symfony_apps_on) || code=$?
+          [ "$code" = 2 ] || { echo "::error::autostart does not notice an .env it cannot read ($code)"; exit 1; }
+          rm -f "$HOME/spelling/.env"
+          (cd "$HOME/spelling" && symfony_apps_on) || { echo "::error::autostart takes a missing .env for \"off\""; exit 1; }
+          grep -qx 'AUTOSTART_SYMFONY=on' .env.example
+          # A docker command the watcher was running outlives it for a moment and holds its lock: the
+          # next watcher would find it taken and exit.
+          end_watcher() {
+            kill "$watcher"
+            wait "$watcher" 2>/dev/null || true
+            flock -w 20 "$HOME/.local/state/dockermaster/autostart.watch.lock" true
+          }
+          # Turned off: no server, no file of Symfony CLI removed, and that is no failure. The
+          # watcher leaves them alone as well, also when they are turned on again later that day.
+          sed -i '/^AUTOSTART_SYMFONY=/d' .env
+          echo 'AUTOSTART_SYMFONY=off' >> .env
+          pids_before=$(cd "$var" && find . -name '*.pid' | sort)
+          apps_untouched() {
+            if [ -e "$HOME/symfony-calls" ]; then echo "::error::$1 started a Symfony app that .env turns off"; exit 1; fi
+            [ "$(cd "$var" && find . -name '*.pid' | sort)" = "$pids_before" ] || { echo "::error::$1 removed files of Symfony CLI although .env turns that off"; exit 1; }
+          }
+          ./autostart.sh --force || { echo "::error::autostart --force failed because of Symfony apps that .env turns off"; exit 1; }
+          apps_untouched "autostart --force"
+          [ "$(grep -c 'AUTOSTART_SYMFONY in .env is not "on"' "$log")" = 1 ] || { echo "::error::autostart does not say why it starts no Symfony app: $(cat "$log")"; exit 1; }
+          rm "$HOME/.local/state/dockermaster/autostart.boot"
+          DOCKERMASTER_AUTOSTART_POLL=1 ./autostart.sh &
+          watcher=$!
+          for i in $(seq 20); do [ -s "$HOME/.local/state/dockermaster/autostart.boot" ] && break; sleep 1; done
+          [ -s "$HOME/.local/state/dockermaster/autostart.boot" ]
+          apps_untouched "the watcher"
+          sed -i 's/^AUTOSTART_SYMFONY=off$/AUTOSTART_SYMFONY=on/' .env
+          sleep 4
+          apps_untouched "the watcher, after the apps were turned on again,"
+          end_watcher
+          [ "$(grep -c 'AUTOSTART_SYMFONY in .env is not "on"' "$log")" = 2 ]
+          # A link to a file that is not there yet, as on a drive WSL mounts late: nothing is touched
+          # and nothing is decided, and once the file says "on", the apps start.
+          late_env() { mv .env "$HOME/late.env"; ln -s "$HOME/not-mounted/late.env" .env; }
+          rm "$HOME/.local/state/dockermaster/autostart.boot"
+          cp -r "$var" "$HOME/var.keep"
+          late_env
+          if ./autostart.sh --force; then echo "::error::autostart --force reported success without being able to read .env"; exit 1; fi
+          apps_untouched "autostart --force with an unreadable .env"
+          # The same without a single Symfony app: the boot marker would keep the watcher from ever
+          # removing the outdated files.
+          mv "$HOME/app/bin/console" "$HOME/console.keep"
+          if ./autostart.sh --force; then echo "::error::autostart --force without Symfony apps reported success without being able to read .env"; exit 1; fi
+          if [ -e "$HOME/.local/state/dockermaster/autostart.boot" ]; then echo "::error::autostart --force marked this boot as done without being able to read .env"; exit 1; fi
+          mv "$HOME/console.keep" "$HOME/app/bin/console"
+          DOCKERMASTER_AUTOSTART_POLL=1 ./autostart.sh &
+          watcher=$!
+          sleep 4
+          apps_untouched "the watcher with an unreadable .env"
+          [ "$(grep -c '.env cannot be read' "$log")" = 3 ] || { echo "::error::an unreadable .env is not logged once by each --force and once by the watcher: $(cat "$log")"; exit 1; }
+          mkdir "$HOME/not-mounted"
+          mv "$HOME/late.env" "$HOME/not-mounted/late.env"
+          apps_started() {
+            for i in $(seq 20); do [ -s "$HOME/.local/state/dockermaster/autostart.boot" ] && break; sleep 1; done
+            [ -s "$HOME/.local/state/dockermaster/autostart.boot" ] || { echo "::error::$1 did not finish with the Symfony apps: $(cat "$log")"; exit 1; }
+            grep -q -- "--port=18091" "$HOME/symfony-calls" || { echo "::error::$1 did not start the Symfony app"; exit 1; }
+            if [ -e "$var/dead.pid" ]; then echo "::error::$1 started Symfony apps without removing the outdated files of Symfony CLI first"; exit 1; fi
+            end_watcher
+            pkill -f '^python3 -m http.server 18091' || true
+            rm "$HOME/symfony-calls"
+            cp -r "$HOME/var.keep/." "$var/"
+          }
+          apps_started "the watcher, once it could read .env,"
+          rm .env
+          mv "$HOME/not-mounted/late.env" .env
+          # Turned on while the watcher still waits for Docker: the outdated files it left alone at
+          # its start go before the server starts — with them Symfony CLI would start nothing.
+          rm "$HOME/.local/state/dockermaster/autostart.boot"
+          sed -i 's/^AUTOSTART_SYMFONY=on$/AUTOSTART_SYMFONY=off/' .env
+          mkdir "$HOME/no-docker"
+          printf '#!/bin/sh\n[ ! -e "$HOME/no-docker/wait" ] || exit 1\nexec %s "$@"\n' "$(command -v docker)" > "$HOME/no-docker/docker"
+          chmod +x "$HOME/no-docker/docker"
+          touch "$HOME/no-docker/wait"
+          PATH="$HOME/no-docker:$PATH" DOCKERMASTER_AUTOSTART_POLL=1 ./autostart.sh &
+          watcher=$!
+          sleep 3
+          apps_untouched "the watcher, waiting for Docker,"
+          sed -i 's/^AUTOSTART_SYMFONY=off$/AUTOSTART_SYMFONY=on/' .env
+          rm "$HOME/no-docker/wait"
+          apps_started "the watcher, turned on before Docker answered,"
+          rm "$HOME/.local/state/dockermaster/autostart.boot"
+          : > "$log"
+          # An .env from before the setting existed has no such line: the apps start as they did.
+          sed -i '/^AUTOSTART_SYMFONY=/d' .env
+          # Everything comes up: exit code 0 and the boot marker.
+          ./autostart.sh --force
+          [ -s "$HOME/.local/state/dockermaster/autostart.boot" ]
+          [ "$(cat "$HOME/symfony-calls")" = "server:start --dir=$HOME/app --port=18091 --no-tls --listen-ip=127.0.0.1 -d" ]
+          grep -q 'Uruchomiono serwer ciapp.sf.localhost (port 18091)\.' "$log"
+          grep -q 'cibusy.sf.localhost: port 18093 jest już zajęty' "$log"
+          # Separate commands: under set -e a failure inside an && list does not abort the step.
+          for gone in wrongdir notserver reused dead h/worker-dead h/worker-reused; do
+            if [ -e "$var/$gone.pid" ]; then echo "::error::$gone.pid został, choć jest nieaktualny"; exit 1; fi
+          done
+          for kept in live livesub nodir foreign strpid a-baddir h/worker-live h/worker-argv0 h/worker-nodir; do
+            if [ ! -e "$var/$kept.pid" ]; then echo "::error::$kept.pid zniknął, choć jest aktualny albo nie nasz"; exit 1; fi
+          done
+          # An app that reports a start and launches nothing is an error — even though ciapp
+          # from the previous run is still running and would hold the lock had it leaked.
+          (cd "$HOME/liar" && "$GITHUB_WORKSPACE/docker" route-add ciliar.sf.localhost 18094)
+          lines=$(grep -c . "$log")
+          if ./autostart.sh --force; then
+            echo "::error::autostart zgłosił sukces, choć ciliar nic nie uruchomił"
+            exit 1
+          fi
+          [ "$(grep -c . "$log")" -gt "$lines" ] || { echo "::error::drugi przebieg nic nie zapisał — blokada została w procesie serwera"; exit 1; }
+          grep -qx "server:start --dir=$HOME/liar --port=18094 --no-tls --listen-ip=127.0.0.1 -d" "$HOME/symfony-calls"
+          grep -q 'Serwer ciliar.sf.localhost zgłosił start, ale nic nie słucha na porcie 18094' "$log"
+          grep -q 'ciapp.sf.localhost: port 18091 jest już zajęty' "$log"
+          # The watcher starts applications once per system boot. Servers it starts must not
+          # take over its lock: once the watcher stops, the next one must be able to start.
+          ./docker route-remove ciliar.sf.localhost >/dev/null
+          pkill -f '^python3 -m http.server 18091' || true
+          rm -f "$HOME/.local/state/dockermaster/autostart.boot" "$HOME/symfony-calls"
+          DOCKERMASTER_AUTOSTART_POLL=1 ./autostart.sh &
+          watcher=$!
+          for i in $(seq 20); do [ -s "$HOME/.local/state/dockermaster/autostart.boot" ] && break; sleep 1; done
+          [ -s "$HOME/.local/state/dockermaster/autostart.boot" ]
+          grep -qx "server:start --dir=$HOME/app --port=18091 --no-tls --listen-ip=127.0.0.1 -d" "$HOME/symfony-calls"
+          # A server stopped manually after startup stays stopped — the watcher does not revive it.
+          pkill -f '^python3 -m http.server 18091' || true
+          sleep 4
+          [ "$(grep -c . "$HOME/symfony-calls")" = 1 ]
+          kill "$watcher"
+          wait "$watcher" 2>/dev/null || true
+          # --watch waits for the lock: if an app server held it, it would never start at all.
+          DOCKERMASTER_AUTOSTART_POLL=1 timeout 6 ./autostart.sh --watch || [ $? = 124 ]
+          [ "$(grep -c 'Czuwanie: start' "$log")" = 2 ] || { echo "::error::serwer aplikacji przejął blokadę czuwania"; exit 1; }
+          kill "$busy" "$live" "$livesub" "$wrongdir" "$notserver" "$reused"
+          pkill -f '^python3 -m http.server 1809' || true
+          pkill -x -f 'sleep 3001' || true
+          for host in ciapp cinope cibusy; do ./docker route-remove "$host.sf.localhost"; done
+          cp "$HOME/env.keep" .env
+
+      # The hub serves any project, so any name under .localhost — not just
+      # *.sf.localhost and *.wp.localhost — should get a certificate the browser trusts.
+      - name: Any .localhost domain gets a trusted certificate
+        run: |
+          https() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 --cacert certs/ca.crt --resolve "$1:443:127.0.0.1" "https://$1/" || true; }
+          wait_for() { local i; for i in $(seq 20); do [ "$(https "$1")" = "$2" ] && return 0; sleep 1; done; echo "::error::https://$1 → $(https "$1"), oczekiwano $2"; return 1; }
+          project() { docker run -d --name "$1" --network devnet --label traefik.enable=true \
+            --label "traefik.http.routers.$1.rule=Host(\`$2\`)" traefik/whoami:latest >/dev/null; }
+          # A container with an arbitrary domain: without a certificate HTTPS fails verification,
+          # and status says what to do.
+          project ci_custom custom.localhost
+          sleep 3
+          [ "$(https custom.localhost)" = 000 ]
+          # No color codes — they separate the domain name from the rest of the message.
+          ./docker status | sed 's/\x1b\[[0-9;]*m//g' | grep -q 'custom.localhost nie ma certyfikatu'
+          ./docker cert-add custom.localhost
+          wait_for custom.localhost 200
+          ./docker status | grep -qx '  custom.localhost'
+          # A wildcard one level down covers every name below it.
+          project ci_multi a.multi.localhost
+          ./docker cert-add '*.multi.localhost'
+          wait_for a.multi.localhost 200
+          # Browsers reject a bare *.localhost, and the CA signs nothing outside .localhost.
+          for bad in '*.localhost' example.com 'a b.localhost'; do
+            if ./docker cert-add "$bad"; then echo "::error::cert-add przyjął $bad"; exit 1; fi
+          done
+          # A domain covered by the main certificate does not get a separate one.
+          ./docker cert-add ok.sf.localhost | grep -q 'objęta certyfikatem huba'
+          [ ! -e traefik/dynamic/cert-ok.sf.localhost.yml ]
+          # route-add issues the certificate itself.
+          mkdir -p /tmp/anyapp && echo "any-app-ok" > /tmp/anyapp/index.html
+          python3 -m http.server 8998 --directory /tmp/anyapp >/dev/null 2>&1 &
+          anyapp=$!
+          ./docker route-add anyapp.localhost 8998 | grep -q 'Wystawiono certyfikat dla'
+          curl -fsS --retry 15 --retry-delay 1 --retry-all-errors \
+            --cacert certs/ca.crt --resolve anyapp.localhost:443:127.0.0.1 \
+            https://anyapp.localhost/ | grep -q any-app-ok
+          # start issues missing certificates for the domains of project containers.
+          project ci_auto auto.localhost
+          ./docker start >/dev/null
+          [ -f traefik/dynamic/cert-auto.localhost.yml ]
+          wait_for auto.localhost 200
+          # ./docker cert also reissues the additional certificates.
+          before=$(openssl x509 -noout -serial -in certs/domains/custom.localhost.crt)
+          ./docker cert >/dev/null
+          [ "$(openssl x509 -noout -serial -in certs/domains/custom.localhost.crt)" != "${before}" ]
+          wait_for custom.localhost 200
+          wait_for a.multi.localhost 200
+          # cert-remove: entry and files disappear, Traefik falls back to the default certificate.
+          ./docker cert-remove custom.localhost
+          [ ! -e certs/domains/custom.localhost.crt ] && [ ! -e traefik/dynamic/cert-custom.localhost.yml ]
+          wait_for custom.localhost 000
+          if ./docker cert-remove custom.localhost; then echo "::error::drugi cert-remove zgłosił sukces"; exit 1; fi
+          # A name over 64 chars: CN has that limit, SAN does not — the certificate must be issued.
+          long="$(printf 'a%.0s' $(seq 60)).long.localhost"
+          project ci_long "$long"
+          ./docker cert-add "$long"
+          wait_for "$long" 200
+          # A failed issuance is not a success: route-add and cert exit with an error code,
+          # the HTTP route stays, and the old key and certificate are left untouched.
+          plain() { sed 's/\x1b\[[0-9;]*m//g'; }
+          before=$(sha256sum certs/domains/auto.localhost.key certs/domains/auto.localhost.crt)
+          chmod 555 certs/domains
+          if ./docker route-add failing.localhost 8998; then echo "::error::route-add zgłosił sukces bez certyfikatu"; exit 1; fi
+          [ -f traefik/dynamic/route-failing.localhost.yml ]
+          if ./docker cert >/dev/null; then echo "::error::./docker cert zgłosił sukces, choć nie odnowił certyfikatów"; exit 1; fi
+          chmod 755 certs/domains
+          [ "$(sha256sum certs/domains/auto.localhost.key certs/domains/auto.localhost.crt)" = "${before}" ]
+          wait_for auto.localhost 200
+          ./docker route-remove failing.localhost
+          # An entry without certificate files: status warns, and start reissues it — even
+          # for a domain that no running project uses.
+          ./docker cert-add idle.localhost
+          rm -f certs/domains/idle.localhost.crt certs/domains/idle.localhost.key
+          ./docker status | plain | grep -q 'idle.localhost — certyfikatu brak'
+          ./docker start >/dev/null
+          openssl verify -CAfile certs/ca.crt certs/domains/idle.localhost.crt
+          # New CA (certs/ directory removed): all recorded domains get certificates from the
+          # new CA, and the suggested certutil command, pasted into bash, passes the Windows path
+          # unchanged (inside double quotes \\ would turn into \).
+          fake="$(mktemp -d)"
+          printf '#!/bin/sh\nprintf "%%s" "\\\\\\\\wsl.localhost\\\\Ubuntu\\\\home\\\\o'"'"'brien\\\\ca.crt"\n' > "$fake/wslpath"
+          chmod +x "$fake/wslpath"
+          mv certs "$fake/old-certs"
+          out=$(PATH="$fake:$PATH" ./docker cert | plain)
+          for host in idle.localhost auto.localhost "$long" '*.multi.localhost'; do
+            stem=${host/\*/_wildcard}
+            openssl verify -CAfile certs/ca.crt "certs/domains/$stem.crt" >/dev/null || { echo "::error::$host nie ma certyfikatu od nowego CA"; exit 1; }
+          done
+          wait_for a.multi.localhost 200
+          hint=$(grep -m1 'certutil.exe' <<< "$out" | sed 's/^ *//')
+          [ -n "$hint" ]
+          got=$(bash -c "certutil.exe() { printf '%s' \"\$4\"; }; $hint")
+          [ "$got" = "\\\\wsl.localhost\\Ubuntu\\home\\o'brien\\ca.crt" ] || { echo "::error::certutil dostałby ścieżkę: $got"; exit 1; }
+          grep -q 'usuń je po odcisku' <<< "$out"
+          # serves NAME CERTIFICATE WHEN: whether Traefik answers for NAME with that certificate.
+          serves() {
+            local want served="" i
+            want=$(openssl x509 -in "$2" -noout -fingerprint -sha256) || return 1
+            for i in $(seq 30); do
+              served=$(openssl s_client -connect 127.0.0.1:443 -servername "$1" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)
+              [ "$served" = "$want" ] && return 0
+              sleep 1
+            done
+            echo "::error::Traefik still serves the old certificate for $1 after $3"
+            return 1
+          }
+          serves_current() { serves any.sf.localhost certs/dev.crt "$1"; }
+          serves_domain() { serves idle.localhost certs/domains/idle.localhost.crt "$1"; }
+          # A new CA created by cert-add or start (not ./docker cert) is served right away too: the
+          # running Traefik is restarted, so it does not keep the certificate of the CA being replaced.
+          mv certs "$fake/old-certs-2"
+          out=$(./docker cert-add later.localhost | plain)
+          grep -q 'usuń je po odcisku' <<< "$out"
+          serves_current "cert-add created a new CA"
+          ./docker cert-remove later.localhost
+          mv certs "$fake/old-certs-3"
+          ./docker start >/dev/null
+          serves_current "start created a new CA"
+          # Even with the CA key, nothing but .localhost names verifies: no real domain, no IP address.
+          # The first name is the control: signed the same way, it must verify.
+          for san in DNS:ok.localhost DNS:example.com IP:127.0.0.1 IP:192.168.1.10 IP:::1 'DNS:ok.localhost,IP:10.0.0.1'; do
+            openssl req -new -nodes -newkey rsa:2048 -keyout "$fake/s.key" -out "$fake/s.csr" -subj /CN=x 2>/dev/null
+            openssl x509 -req -in "$fake/s.csr" -out "$fake/s.crt" -CA certs/ca.crt -CAkey certs/ca.key -CAserial "$fake/s.srl" -CAcreateserial -days 1 \
+              -extfile <(printf 'subjectAltName=%s\n' "$san") 2>/dev/null
+            verdict=$(openssl verify -CAfile certs/ca.crt "$fake/s.crt" 2>&1 || true)
+            if [ "$san" = DNS:ok.localhost ]; then
+              grep -q ': OK$' <<< "$verdict" || { echo "::error::the control certificate does not verify: $verdict"; exit 1; }
+            else
+              grep -q 'subtree violation' <<< "$verdict" || { echo "::error::the CA signs $san: $verdict"; exit 1; }
+            fi
+          done
+          # A certificate with less than 30 days left is issued again by start — the main one,
+          # which nothing else ever replaced, and those of additional domains — and Traefik serves
+          # the new ones. status does not call such a certificate missing: it is still valid.
+          short() {  # $1 key, $2 certificate to replace, $3 SAN list
+            openssl req -new -key "$1" -subj /CN=short -out "$fake/short.csr" 2>/dev/null
+            openssl x509 -req -sha256 -days 10 -in "$fake/short.csr" -out "$2" -CA certs/ca.crt -CAkey certs/ca.key -CAserial "$fake/short.srl" -CAcreateserial \
+              -extfile <(printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "$3") 2>/dev/null
+          }
+          lasts() { openssl x509 -checkend $((31 * 86400)) -noout -in "$1" >/dev/null; }
+          short certs/dev.key certs/dev.crt 'DNS:localhost,DNS:*.sf.localhost'
+          short certs/domains/idle.localhost.key certs/domains/idle.localhost.crt DNS:idle.localhost
+          if lasts certs/dev.crt || lasts certs/domains/idle.localhost.crt; then echo "::error::the short certificates are not short — the test proves nothing"; exit 1; fi
+          if ./docker status | plain | grep -q 'idle.localhost — certyfikatu brak'; then echo "::error::status calls a certificate with 10 days left missing"; exit 1; fi
+          out=$(./docker start | plain)
+          grep -q 'main certificate had less than 30 days left and was issued again' <<< "$out" || { echo "::error::no renewal reported: ${out}"; exit 1; }
+          lasts certs/dev.crt || { echo "::error::the main certificate was not renewed"; exit 1; }
+          lasts certs/domains/idle.localhost.crt || { echo "::error::the certificate of idle.localhost was not renewed"; exit 1; }
+          openssl verify -CAfile certs/ca.crt certs/dev.crt certs/domains/idle.localhost.crt >/dev/null
+          serves_current "a renewal by start"
+          serves_domain "a renewal by start"
+          if ./docker start | plain | grep -q 'issued again'; then echo "::error::a certificate with 825 days left was renewed again"; exit 1; fi
+          # A renewal that cannot be done is reported after the summary and is no failure of the
+          # start: the certificates still work — the main one and that of a domain alike.
+          short certs/dev.key certs/dev.crt 'DNS:localhost,DNS:*.sf.localhost'
+          short certs/domains/idle.localhost.key certs/domains/idle.localhost.crt DNS:idle.localhost
+          mkdir certs/dev.crt.tmp certs/domains/idle.localhost.crt.tmp
+          out=$(./docker start 2>&1) || { echo "::error::start failed because a renewal did: ${out}"; exit 1; }
+          out=$(plain <<< "$out")
+          rmdir certs/dev.crt.tmp certs/domains/idle.localhost.crt.tmp
+          rm -f certs/dev.key.tmp certs/dev.csr certs/domains/idle.localhost.key.tmp certs/domains/idle.localhost.csr
+          grep -q 'GOTOWE' <<< "$out" || { echo "::error::start did not finish: ${out}"; exit 1; }
+          sed -n '/GOTOWE/,$p' <<< "$out" | grep -q 'main certificate expires in less than 30 days and could not be issued again' || { echo "::error::the failed renewal is not reported after the summary: ${out}"; exit 1; }
+          sed -n '/GOTOWE/,$p' <<< "$out" | grep -q 'could not be issued again: idle.localhost' || { echo "::error::the failed renewal of idle.localhost is not reported: ${out}"; exit 1; }
+          if grep -q 'Nie udało się wystawić certyfikatów' <<< "$out"; then echo "::error::a certificate that still works is reported as missing"; exit 1; fi
+          openssl verify -CAfile certs/ca.crt certs/domains/idle.localhost.crt >/dev/null
+          # With no certificate to fall back on — the main one has expired or cannot be read — a
+          # failed issuance is an error: start must not report success with HTTPS broken. Only
+          # HTTPS is broken, though: the hub itself, stopped before, still comes up.
+          ./docker stop >/dev/null
+          cp certs/dev.crt "$fake/dev.crt.short"
+          printf 'not a certificate\n' > certs/dev.crt
+          mkdir certs/dev.crt.tmp
+          if out=$(./docker start 2>&1); then echo "::error::start reported success without a usable main certificate"; exit 1; fi
+          out=$(plain <<< "$out")
+          rmdir certs/dev.crt.tmp
+          rm -f certs/dev.key.tmp certs/dev.csr
+          grep -q 'GOTOWE' <<< "$out" || { echo "::error::start did not bring the hub up without a usable main certificate: ${out}"; exit 1; }
+          sed -n '/GOTOWE/,$p' <<< "$out" | grep -q 'The hub has no working main certificate, and a new one could not be issued' || { echo "::error::the unusable main certificate is not reported after the summary: ${out}"; exit 1; }
+          [ "$(docker inspect -f '{{.State.Running}}' dockermaster_mariadb)" = "true" ]
+          [ "$(docker inspect -f '{{.State.Running}}' dockermaster_traefik)" = "true" ]
+          # cert, where that message sends the user, must not fail without a word.
+          mkdir certs/dev.crt.tmp
+          if out=$(./docker cert 2>&1); then echo "::error::cert reported success without issuing the main certificate"; exit 1; fi
+          grep -q "The hub's main certificate could not be issued" <<< "$out" || { echo "::error::cert does not say that the certificate could not be issued: ${out}"; exit 1; }
+          # cert-add and route-add come across the same certificate. They do their own part — the
+          # domain gets its certificate, the route is saved — and end with a non-zero code too.
+          for cmd in 'cert-add ci-unusable-cert.localhost' 'route-add ci-unusable-route.localhost 8997'; do
+            # shellcheck disable=SC2086 # a command with its arguments
+            if out=$(./docker $cmd 2>&1); then echo "::error::${cmd%% *} reported success without a usable main certificate"; exit 1; fi
+            grep -q 'The hub has no working main certificate, and a new one could not be issued' <<< "$out" || { echo "::error::${cmd%% *} failed for another reason: ${out}"; exit 1; }
+            # The second time there is no certificate file at all.
+            rm -f certs/dev.crt
+          done
+          rmdir certs/dev.crt.tmp
+          rm -f certs/dev.key.tmp certs/dev.csr
+          openssl verify -CAfile certs/ca.crt certs/domains/ci-unusable-cert.localhost.crt certs/domains/ci-unusable-route.localhost.crt >/dev/null
+          out=$(./docker status | plain)
+          grep -q 'ci-unusable-route.localhost' <<< "$out" || { echo "::error::the route added next to an unusable main certificate is missing: ${out}"; exit 1; }
+          cp "$fake/dev.crt.short" certs/dev.crt
+          ./docker start >/dev/null
+          lasts certs/dev.crt && lasts certs/domains/idle.localhost.crt
+          serves_current "the next start"
+          # The certificate alone does not tell: with a key that belongs to another one, or an empty
+          # one, Traefik has nothing to serve. So a failed renewal is an error here too, for the main
+          # certificate and for a domain alike, and not a warning that the old one still works.
+          pair() { [ "$(openssl x509 -noout -pubkey -in "$1.crt")" = "$(openssl pkey -pubout -in "$1.key" 2>/dev/null)" ]; }
+          short certs/dev.key certs/dev.crt 'DNS:localhost,DNS:*.sf.localhost'
+          short certs/domains/idle.localhost.key certs/domains/idle.localhost.crt DNS:idle.localhost
+          openssl genrsa -out "$fake/other.key" 2048 2>/dev/null
+          cp "$fake/other.key" certs/dev.key
+          : > certs/domains/idle.localhost.key
+          mkdir certs/dev.crt.tmp certs/domains/idle.localhost.crt.tmp
+          if out=$(./docker start 2>&1); then echo "::error::start reported success with keys that do not match"; exit 1; fi
+          out=$(plain <<< "$out")
+          rmdir certs/dev.crt.tmp certs/domains/idle.localhost.crt.tmp
+          rm -f certs/dev.key.tmp certs/dev.csr certs/domains/idle.localhost.key.tmp certs/domains/idle.localhost.csr
+          grep -q 'The hub has no working main certificate, and a new one could not be issued' <<< "$out" || { echo "::error::a main certificate without its key is not reported: ${out}"; exit 1; }
+          grep -q 'Nie udało się wystawić certyfikatów dla: idle.localhost' <<< "$out" || { echo "::error::a domain certificate without its key is not reported: ${out}"; exit 1; }
+          if grep -q 'could not be issued again' <<< "$out"; then echo "::error::a certificate without its key is said to work still: ${out}"; exit 1; fi
+          ./docker start >/dev/null
+          pair certs/dev && pair certs/domains/idle.localhost
+          serves_current "certificates without their keys were issued again"
+          serves_domain "certificates without their keys were issued again"
+          # The same with 825 days left: nothing is due, and the pair is replaced all the same.
+          cp "$fake/other.key" certs/dev.key
+          cp "$fake/other.key" certs/domains/idle.localhost.key
+          ./docker start >/dev/null
+          pair certs/dev || { echo "::error::a main certificate with the key of another was left in place"; exit 1; }
+          pair certs/domains/idle.localhost || { echo "::error::a domain certificate with the key of another was left in place"; exit 1; }
+          serves_current "a key that does not match was replaced"
+          serves_domain "a key that does not match was replaced"
+          # A restart of Traefik that fails is made up for by the next start, although the certificate
+          # is in order by then: otherwise Traefik would serve the old one until it expires.
+          short certs/dev.key certs/dev.crt 'DNS:localhost,DNS:*.sf.localhost'
+          mkdir "$fake/no-restart"
+          printf '#!/bin/sh\n[ "$1" != restart ] || exit 1\nexec %s "$@"\n' "$(command -v docker)" > "$fake/no-restart/docker"
+          chmod +x "$fake/no-restart/docker"
+          if out=$(PATH="$fake/no-restart:$PATH" ./docker start 2>&1); then echo "::error::start reported success without restarting Traefik: ${out}"; exit 1; fi
+          lasts certs/dev.crt
+          ./docker start >/dev/null
+          serves_current "a restart that had failed"
+          [ ! -e certs/.reload-pending ]
+          # No answer from Docker is not "Traefik is not running": cert issues the certificate, and
+          # the next start restarts Traefik.
+          out=$(DOCKER_HOST=unix:///nonexistent.sock ./docker cert 2>&1) || { echo "::error::cert failed without Docker: ${out}"; exit 1; }
+          grep -q 'Docker did not answer, so Traefik was not restarted' <<< "$out" || { echo "::error::cert does not say that Traefik was not restarted: ${out}"; exit 1; }
+          ./docker start >/dev/null
+          serves_current "a cert without Docker"
+          # The same in the middle of a start: it says so after the summary.
+          short certs/dev.key certs/dev.crt 'DNS:localhost,DNS:*.sf.localhost'
+          printf '#!/bin/sh\n[ "$*" != "ps --format {{.Names}}" ] || exit 1\nexec %s "$@"\n' "$(command -v docker)" > "$fake/no-restart/docker"
+          out=$(PATH="$fake/no-restart:$PATH" ./docker start 2>&1 | plain)
+          sed -n '/GOTOWE/,$p' <<< "$out" | grep -q 'Docker did not answer, so Traefik was not restarted' || { echo "::error::start does not say that Traefik was not restarted: ${out}"; exit 1; }
+          ./docker start >/dev/null
+          serves_current "a start Docker had not answered"
+          # A domain's certificate is replaced only when its entry for Traefik can be as well: Traefik
+          # reads a new certificate only with a new entry, and the next start would see nothing to do.
+          short certs/domains/idle.localhost.key certs/domains/idle.localhost.crt DNS:idle.localhost
+          mkdir traefik/dynamic/cert-idle.localhost.yml.tmp
+          ./docker start >/dev/null 2>&1
+          rmdir traefik/dynamic/cert-idle.localhost.yml.tmp
+          if lasts certs/domains/idle.localhost.crt; then echo "::error::a certificate was replaced without a new entry for Traefik"; exit 1; fi
+          ./docker start >/dev/null
+          lasts certs/domains/idle.localhost.crt
+          serves_domain "a renewal the entry had blocked"
+          # A key this user may not read is another matter: Traefik runs as root and reads it, so
+          # a renewal that fails is still only a warning.
+          short certs/dev.key certs/dev.crt 'DNS:localhost,DNS:*.sf.localhost'
+          chmod 000 certs/dev.key
+          mkdir certs/dev.crt.tmp
+          out=$(./docker start 2>&1) || { echo "::error::start failed because of a key only root can read: ${out}"; exit 1; }
+          rmdir certs/dev.crt.tmp
+          rm -f certs/dev.key.tmp certs/dev.csr
+          grep -q 'could not be issued again' < <(plain <<< "$out") || { echo "::error::the failed renewal is not reported: ${out}"; exit 1; }
+          # In a terminal mv asks before it replaces such a file. Nobody is there to answer: script
+          # gives the command a terminal with no input.
+          out=$(timeout 300 script -qec './docker start' /dev/null < /dev/null) || { echo "::error::start in a terminal failed to replace a key of another user: ${out}"; exit 1; }
+          if grep -q 'overriding mode' <<< "$out"; then echo "::error::start asked before replacing a key: ${out}"; exit 1; fi
+          pair certs/dev
+          serves_current "a key only root could read was replaced"
+          # A certs/ this user may not write, as after a first start with sudo: the notice about the
+          # CA cannot be ticked off, and start still finishes and succeeds.
+          : > certs/.ca-trust-pending
+          : > certs/.reload-pending
+          chmod 555 certs
+          code=0
+          out=$(./docker start 2>&1) || code=$?
+          chmod 755 certs
+          [ "$code" -eq 0 ] || { echo "::error::start failed because the CA notice could not be ticked off: ${out}"; exit 1; }
+          grep -q '.ca-trust-pending could not be removed' < <(plain <<< "$out") || { echo "::error::start does not say why the CA notice will come back: ${out}"; exit 1; }
+          grep -q '.reload-pending could not be removed' < <(plain <<< "$out") || { echo "::error::start does not say why it will restart Traefik every time: ${out}"; exit 1; }
+          ./docker start >/dev/null
+          [ ! -e certs/.ca-trust-pending ] && [ ! -e certs/.reload-pending ]
+          # An expired CA still signs, but the browser accepts nothing it has signed: start creates a
+          # new one and says so, instead of issuing useless certificates and reporting success.
+          mkdir "$fake/expired"
+          : > "$fake/expired/index"
+          echo 01 > "$fake/expired/serial"
+          printf '[ca]\ndefault_ca=d\n[d]\ndatabase=%s/index\nserial=%s/serial\nnew_certs_dir=%s\ndefault_md=sha256\npolicy=p\nx509_extensions=e\n[p]\ncommonName=supplied\n[e]\nbasicConstraints=critical,CA:TRUE\n' \
+            "$fake/expired" "$fake/expired" "$fake/expired" > "$fake/expired/ca.cnf"
+          openssl req -new -key certs/ca.key -subj '/CN=Expired CA' -out "$fake/expired/ca.csr"
+          openssl ca -batch -config "$fake/expired/ca.cnf" -selfsign -keyfile certs/ca.key -in "$fake/expired/ca.csr" \
+            -startdate 200101000000Z -enddate 210101000000Z -notext -out certs/ca.crt 2>/dev/null
+          if openssl x509 -checkend 0 -noout -in certs/ca.crt >/dev/null; then echo "::error::the CA is not expired — the test proves nothing"; exit 1; fi
+          # When that cannot be done, HTTPS is broken, and the hub still comes up.
+          ./docker stop >/dev/null
+          mkdir certs/ca.crt.tmp
+          if out=$(./docker start 2>&1); then echo "::error::start reported success with an expired CA"; exit 1; fi
+          out=$(plain <<< "$out")
+          grep -q 'Nie udało się wystawić certyfikatów dla:.*idle.localhost' <<< "$out" || { echo "::error::a domain certificate signed by an expired CA is called issued: ${out}"; exit 1; }
+          if add=$(./docker cert-add ci-expired-ca.localhost 2>&1); then echo "::error::cert-add reported success with an expired CA"; exit 1; fi
+          grep -q 'Nie udało się wystawić certyfikatu dla ci-expired-ca.localhost' < <(plain <<< "$add") || { echo "::error::cert-add issued a certificate signed by an expired CA: ${add}"; exit 1; }
+          rmdir certs/ca.crt.tmp
+          grep -q 'GOTOWE' <<< "$out" || { echo "::error::start did not bring the hub up with an expired CA: ${out}"; exit 1; }
+          sed -n '/GOTOWE/,$p' <<< "$out" | grep -q 'The hub has no working main certificate' || { echo "::error::an expired CA is not reported after the summary: ${out}"; exit 1; }
+          out=$(./docker start)
+          grep -q 'dodaj CA huba do zaufanych' < <(plain <<< "$out") || { echo "::error::start does not say that the CA is new: ${out}"; exit 1; }
+          openssl x509 -checkend 0 -noout -in certs/ca.crt >/dev/null || { echo "::error::an expired CA was left in place"; exit 1; }
+          openssl verify -CAfile certs/ca.crt certs/dev.crt certs/domains/idle.localhost.crt >/dev/null
+          serves_current "an expired CA was replaced"
+          serves_domain "an expired CA was replaced"
+          # Files of a run with sudo that was cut off: this user may not write to them, and every
+          # later attempt would fail on them. certs/ is this user's, so they can be removed.
+          : > certs/dev.key.tmp
+          : > certs/dev.csr
+          : > certs/dev.crt.tmp
+          chmod 000 certs/dev.key.tmp certs/dev.csr certs/dev.crt.tmp
+          cp certs/dev.crt "$fake/dev.crt.before"
+          out=$(./docker cert 2>&1) || { echo "::error::files of an interrupted run block cert: ${out}"; exit 1; }
+          if cmp -s certs/dev.crt "$fake/dev.crt.before"; then echo "::error::cert did not issue the main certificate"; exit 1; fi
+          [ ! -e certs/dev.key.tmp ] && [ ! -e certs/dev.csr ] && [ ! -e certs/dev.crt.tmp ]
+          pair certs/dev
+          # A main certificate signed by another CA — the hub's was replaced and this one was not
+          # issued again then — is in date and still useless: the browser trusts the current CA.
+          openssl req -x509 -nodes -newkey rsa:2048 -days 800 -subj /CN=another-ca -addext 'subjectAltName=DNS:*.sf.localhost' \
+            -keyout certs/dev.key -out certs/dev.crt 2>/dev/null
+          lasts certs/dev.crt
+          # Nor does it help that the system trusts that CA, as it may an earlier one of the hub.
+          mkdir "$fake/system-cas"
+          cp certs/dev.crt "$fake/system-cas/"
+          openssl rehash "$fake/system-cas"
+          SSL_CERT_DIR="$fake/system-cas" ./docker cert-add ci-unusable-cert.localhost >/dev/null
+          openssl verify -CAfile certs/ca.crt certs/dev.crt >/dev/null || { echo "::error::a main certificate signed by another CA was left in place"; exit 1; }
+          serves_current "the main certificate of another CA was replaced"
+          ./docker route-remove ci-unusable-route.localhost >/dev/null
+          ./docker cert-remove ci-unusable-route.localhost >/dev/null
+          ./docker cert-remove ci-unusable-cert.localhost >/dev/null
+          # A domain in a container label is any text at all. status prints it as text: an escape
+          # sequence in it must not reach the terminal, whether as the ESC byte or spelled \033.
+          docker run -d --name ci_escape --network devnet --label traefik.enable=true \
+            --label "$(printf 'traefik.http.routers.ci_escape.rule=Host(`bad\033]0;TITLE\007\\033[31m_x.localhost`)')" traefik/whoami:latest >/dev/null
+          out=$(./docker status)
+          line=$(grep -a 'TITLE' <<< "$out")
+          [ -n "$line" ] || { echo "::error::status does not list the domain from the label"; exit 1; }
+          if grep -a -q $'\033]0;' <<< "$line" || grep -a -q $'\007' <<< "$line" || grep -a -q $'\033\\[31m_x' <<< "$line"; then
+            echo "::error::status passes an escape sequence from a container label to the terminal"; exit 1
+          fi
+          docker rm -f ci_escape >/dev/null
+          # The same for a container that carries the hub's project label without being one of
+          # its services: Compose would print its service label as it is.
+          docker run -d --name ci_escape_service --label com.docker.compose.project=dockermaster --label com.docker.compose.oneoff=False \
+            --label com.docker.compose.config-hash=ci --label "$(printf 'com.docker.compose.service=x\033]0;TITLE\007\033[31m')" traefik/whoami:latest >/dev/null
+          listed=$(docker compose ps)
+          grep -a -q $'\033]0;TITLE' <<< "$listed" || { echo "::error::Compose does not list the container with the service label — the test proves nothing"; exit 1; }
+          out=$(./docker status)
+          if grep -a -q $'\033]0;' <<< "$out" || grep -a -q $'\007' <<< "$out"; then
+            echo "::error::status passes an escape sequence from a service label to the terminal"; exit 1
+          fi
+          grep -q 'dockermaster_traefik' <<< "$out" || { echo "::error::status no longer lists the hub's containers: ${out}"; exit 1; }
+          docker rm -f ci_escape_service >/dev/null
+          kill "$anyapp"
+          ./docker route-remove anyapp.localhost
+          for host in '*.multi.localhost' auto.localhost anyapp.localhost idle.localhost "$long"; do ./docker cert-remove "$host"; done
+          docker rm -f ci_custom ci_multi ci_auto ci_long
+
+      # Docker Desktop resumes containers before WSL is ready. One that mounts a file fails and
+      # autostart.sh brings it back; one that mounts only directories starts with them empty and
+      # nothing notices. status must warn about such project containers — and only about those
+      # with a restart policy — the hub's Traefik must carry its own file mount, and that mount
+      # must actually make a resumed container fail when its sources are missing.
+      - name: status warns about project containers that mount only directories
+        run: |
+          t="$(mktemp -d)"
+          trap 'docker rm -f ci_dironly ci_withfile ci_norestart ci_sysfile ci_guarded ci_unguarded >/dev/null 2>&1 || true' EXIT
+          echo x > "$t/f"
+          docker run -d --name ci_dironly --network devnet --restart unless-stopped -v "$t:/data" busybox sleep 600
+          # A file Docker Desktop serves from its VM is no guard.
+          docker run -d --name ci_sysfile --network devnet --restart unless-stopped -v "$t:/data" -v /etc/hosts:/sysfile:ro busybox sleep 600
+          docker run -d --name ci_withfile --network devnet --restart unless-stopped -v "$t:/data" -v "$t/f:/f:ro" busybox sleep 600
+          docker run -d --name ci_norestart --network devnet -v "$t:/data" busybox sleep 600
+          out=$(./docker status)
+          grep -q 'ci_dironly.*montuje tylko katalogi' <<< "$out" || { echo "$out"; echo "::error::no warning for ci_dironly"; exit 1; }
+          grep -q 'ci_sysfile.*montuje tylko katalogi' <<< "$out" || { echo "$out"; echo "::error::a file under /etc counted as a guard"; exit 1; }
+          if grep -q 'ci_withfile.*montuje tylko katalogi' <<< "$out"; then echo "::error::warned about a container that mounts a file"; exit 1; fi
+          if grep -q 'ci_norestart.*montuje tylko katalogi' <<< "$out"; then echo "::error::warned about a container without a restart policy"; exit 1; fi
+          docker inspect -f '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' dockermaster_traefik | grep -qxF '/.wsl-ready' \
+            || { echo "::error::Traefik does not mount the /.wsl-ready guard file"; exit 1; }
+          # The guard itself, as at a Windows start: containers that ran before are resumed while
+          # their sources are missing, and Docker mounts an empty directory for each. Over the
+          # guard file the container already has, that fails ("not a directory", a start error
+          # autostart.sh recovers from); without a guard the container runs with an empty /data.
+          p="$(mktemp -d)/proj"
+          mkdir -p "$p/public" && echo ok > "$p/public/index.html" && echo 'x: 1' > "$p/compose.yml"
+          docker run -d --name ci_guarded --restart unless-stopped -v "$p/public:/data" -v "$p/compose.yml:/.wsl-ready:ro" busybox sleep 600
+          docker run -d --name ci_unguarded --restart unless-stopped -v "$p/public:/data" busybox sleep 600
+          docker stop -t 1 ci_guarded ci_unguarded
+          mv "$p" "$p.away"
+          if docker start ci_guarded 2>/dev/null; then echo "::error::the guard did not stop a start without its sources"; exit 1; fi
+          docker inspect -f '{{.State.Error}}' ci_guarded | grep -q 'not a directory' \
+            || { echo "::error::no start error recorded, so autostart.sh would not recover it"; exit 1; }
+          docker start ci_unguarded
+          # Captured first: a failing exec must fail the step, not pass as an empty listing.
+          listing=$(docker exec ci_unguarded ls -A /data)
+          [ -z "$listing" ] || { echo "::error::the unguarded control did not come up empty — the test proves nothing"; exit 1; }
+          docker rm -f ci_guarded ci_unguarded
+
+      - name: Stop hub
+        run: ./docker stop
+
+      # A hub first started with COMPOSE_PROJECT_NAME set was created under that name. The scripts
+      # manage only the project dockermaster: with such a hub's containers present, start, stop
+      # and status must refuse and change nothing — stop used to take them for project
+      # containers. The autostart sees no hub in them either, and has to log that reason rather
+      # than "the hub is stopped": it restores nothing and starts no Symfony app. With only the
+      # database volume of such a hub left, start says where the databases are when it creates a
+      # new, empty one. Last step: it removes the hub's own database volume.
+      - name: A hub created under another project name is not taken over
+        run: |
+          plain() { sed 's/\x1b\[[0-9;]*m//g'; }
+          # The other hub's database container, as Docker leaves it after a restart of Windows:
+          # down, with a start error (a folder in place of a mounted file — see the autostart steps).
+          auto_home=$(mktemp -d)
+          log="$auto_home/.local/state/dockermaster/autostart.log"
+          src="$auto_home/mount/group"
+          mkdir -p "${src%/*}" "$auto_home/app/bin"
+          printf 'root:x:0:\n' > "$src"
+          docker run -d --name dockermaster_mariadb --label com.docker.compose.project=ci_other --network devnet \
+            --restart unless-stopped -v "$src:/etc/group:ro" busybox sleep 600 >/dev/null
+          sleep 6
+          docker stop -t 1 dockermaster_mariadb >/dev/null
+          rm "$src"
+          mkdir "$src"
+          if docker start dockermaster_mariadb 2>/dev/null; then echo "::error::the container started with a folder in place of the file — the test proves nothing"; exit 1; fi
+          [ -n "$(docker inspect -f '{{.State.Error}}' dockermaster_mariadb)" ]
+          rmdir "$src"
+          printf 'root:x:0:\n' > "$src"
+          if HOME="$auto_home" DOCKERMASTER_AUTOSTART_SETTLE=0 ./autostart.sh --force; then echo "::error::autostart reported success with a hub of another project down"; exit 1; fi
+          [ "$(docker inspect -f '{{.State.Status}}' dockermaster_mariadb)" = "exited" ] || { echo "::error::autostart started a container of another project's hub"; exit 1; }
+          grep -q 'The hub was created under the Compose project name ci_other, not dockermaster' "$log" || { echo "::error::autostart does not say why it restores nothing: $(cat "$log")"; exit 1; }
+          if grep -q 'hub jest zatrzymany' "$log"; then echo "::error::autostart calls a hub of another project stopped"; exit 1; fi
+
+          state() { docker ps -a --no-trunc --format '{{.ID}} {{.State}}' | sort; cat .stopped-projects 2>/dev/null || true; }
+          before=$(state)
+          for cmd in start stop status; do
+            if out=$(./docker "$cmd" 2>&1); then echo "::error::./docker $cmd managed a hub of another project"; exit 1; fi
+            grep -q 'This hub was created under the Compose project name ci_other, not dockermaster' < <(plain <<< "$out") || { echo "::error::./docker $cmd: ${out}"; exit 1; }
+          done
+          [ "$(state)" = "$before" ] || { echo "::error::a refused command changed containers or the list of stopped projects"; exit 1; }
+
+          # The same hub running, and a route to a Symfony app: the app is not started, and the log
+          # gives the reason again instead of "the hub's database is not running".
+          docker start dockermaster_mariadb >/dev/null
+          touch "$auto_home/app/bin/console"
+          printf '# Directory: %s\nhttp:\n  services:\n    ci-foreign:\n      loadBalancer:\n        servers:\n          - url: "http://host.docker.internal:8765"\n' "$auto_home/app" > traefik/dynamic/route-ci-foreign.sf.localhost.yml
+          if HOME="$auto_home" DOCKERMASTER_AUTOSTART_SETTLE=0 ./autostart.sh --force; then echo "::error::autostart reported success although it could start no Symfony app"; exit 1; fi
+          [ "$(grep -c 'The hub was created under the Compose project name ci_other' "$log")" = 2 ] || { echo "::error::no reason in the log for the Symfony app left down: $(cat "$log")"; exit 1; }
+          if grep -q 'baza huba nie działa' "$log"; then echo "::error::autostart says the database is down while another project's hub runs it"; exit 1; fi
+          rm -f traefik/dynamic/route-ci-foreign.sf.localhost.yml
+          # Stopped in the ordinary way it is nothing to restore, and no route is left: the reason
+          # is logged all the same, and the pass is not a success.
+          docker stop -t 1 dockermaster_mariadb >/dev/null
+          [ -z "$(docker inspect -f '{{.State.Error}}' dockermaster_mariadb)" ]
+          if HOME="$auto_home" DOCKERMASTER_AUTOSTART_SETTLE=0 ./autostart.sh --force; then echo "::error::autostart reported success next to a stopped hub of another project"; exit 1; fi
+          [ "$(grep -c 'The hub was created under the Compose project name ci_other' "$log")" = 3 ] || { echo "::error::no reason in the log with the other project's hub stopped: $(cat "$log")"; exit 1; }
+          if grep -q 'nic do przywrócenia' "$log"; then echo "::error::autostart says there is nothing to restore next to a hub of another project"; exit 1; fi
+          docker rm -f dockermaster_mariadb >/dev/null
+          # What is left of such a hub once some of its containers were removed by hand counts too.
+          docker create --name dockermaster_mailpit --label com.docker.compose.project=ci_other busybox true >/dev/null
+          if out=$(./docker stop 2>&1); then echo "::error::./docker stop managed what is left of a hub of another project"; exit 1; fi
+          grep -q 'This hub was created under the Compose project name ci_other, not dockermaster' < <(plain <<< "$out") || { echo "::error::./docker stop: ${out}"; exit 1; }
+          docker rm dockermaster_mailpit >/dev/null
+          docker volume rm dockermaster_internal-mariadb >/dev/null
+          docker volume create --label com.docker.compose.project=ci_other --label com.docker.compose.volume=internal-mariadb ci_other_internal-mariadb >/dev/null
+          # The stack DockerMaster 1.x made for a project has a volume with the same key, and one
+          # for Redis. It is usually that project's own database — or this hub's, when the hub is
+          # a 1.x stack upgraded in a directory with another name: it gets a notice of its own.
+          docker volume create --label com.docker.compose.project=ci_legacy --label com.docker.compose.volume=internal-mariadb ci_legacy_internal-mariadb >/dev/null
+          docker volume create --label com.docker.compose.project=ci_legacy --label com.docker.compose.volume=internal-redis ci_legacy_internal-redis >/dev/null
+          # A second volume that qualifies: the notice lists both.
+          docker volume create --label com.docker.compose.project=ci_third --label com.docker.compose.volume=internal-mariadb ci_third_internal-mariadb >/dev/null
+          # A fake docker that breaks the calls matching a pattern, as in the stop step above.
+          mkdir -p /tmp/docker-shim
+          printf '#!/bin/bash\nif [ -n "${FAIL_DOCKER_RE:-}" ] && [[ "$*" =~ $FAIL_DOCKER_RE ]]; then echo "error during connect: lookup docker.invalid: no such host" >&2; exit 1; fi\nexec %s "$@"\n' "$(command -v docker)" > /tmp/docker-shim/docker
+          chmod +x /tmp/docker-shim/docker
+          # Docker cannot say whether the hub's volume exists, or which other volumes do: start
+          # stops before it creates a database that would come without the notice.
+          for failing in '^volume inspect dockermaster_internal-mariadb' '^volume ls '; do
+            expected="Could not list Docker's volumes"
+            [ "$failing" = '^volume ls ' ] || expected='Could not check whether the database volume'
+            if out=$(FAIL_DOCKER_RE="$failing" PATH="/tmp/docker-shim:$PATH" ./docker start 2>&1); then echo "::error::start went on with 'docker $failing' broken"; exit 1; fi
+            grep -q "$expected" <<< "$out" || { echo "::error::start failed for another reason with 'docker $failing' broken: ${out}"; exit 1; }
+            if docker volume inspect dockermaster_internal-mariadb >/dev/null 2>&1; then echo "::error::a refused start created the database volume"; exit 1; fi
+          done
+          # The start that creates the database volume fails (port 80 is taken): the notice has to
+          # come from the next one, although by then the volume exists.
+          docker run -d --name ci_port80 -p 127.0.0.1:80:80 traefik/whoami:latest >/dev/null
+          if out=$(./docker start 2>&1); then echo "::error::start succeeded with port 80 taken"; exit 1; fi
+          docker volume inspect dockermaster_internal-mariadb >/dev/null || { echo "::error::the failed start created no database volume — the test proves nothing"; exit 1; }
+          docker rm -f ci_port80 >/dev/null
+          # A start during which Docker cannot say whether the other volume is still there keeps
+          # the notice for the next one instead of dropping it.
+          out=$(FAIL_DOCKER_RE='^volume inspect ci_other_internal-mariadb' PATH="/tmp/docker-shim:$PATH" ./docker start 2>&1 | plain)
+          grep -q 'GOTOWE' <<< "$out" || { echo "::error::start did not finish: ${out}"; exit 1; }
+          if grep -q 'under another Compose project name\|DockerMaster 1.x stack exists' <<< "$out"; then echo "::error::a notice is shown although Docker did not say which volumes are still there"; exit 1; fi
+          [ -f .other-hub-volumes ] || { echo "::error::the notice was dropped although Docker did not say the volume is gone"; exit 1; }
+          out=$(./docker start 2>&1 | plain)
+          grep -q 'exists under another Compose project name: ci_other_internal-mariadb, ci_third_internal-mariadb' <<< "$out" || { echo "::error::no notice about the other hub's volume: ${out}"; exit 1; }
+          if grep 'under another Compose project name' <<< "$out" | grep -q 'ci_legacy'; then echo "::error::the notice takes the database volume of a 1.x stack for a hub's: ${out}"; exit 1; fi
+          grep -q 'database volume of a DockerMaster 1.x stack exists: ci_legacy_internal-mariadb$' <<< "$out" || { echo "::error::no notice about the database volume of a 1.x stack: ${out}"; exit 1; }
+          # Said once.
+          out=$(./docker start 2>&1 | plain)
+          if grep -q 'under another Compose project name\|DockerMaster 1.x stack exists' <<< "$out"; then echo "::error::the notice about the other volumes is repeated"; exit 1; fi
+          # The note cannot be written (a full disk; here a folder in the way): the start that
+          # creates the database still says it, from what it found itself.
+          ./docker stop
+          docker volume rm dockermaster_internal-mariadb >/dev/null
+          mkdir .other-hub-volumes.tmp
+          out=$(./docker start 2>&1 | plain)
+          rmdir .other-hub-volumes.tmp
+          grep -q 'exists under another Compose project name: ci_other_internal-mariadb, ci_third_internal-mariadb' <<< "$out" || { echo "::error::no notice about the other hub's volume when the note cannot be written: ${out}"; exit 1; }
+          if grep 'under another Compose project name' <<< "$out" | grep -q 'ci_legacy'; then echo "::error::the notice takes the database volume of a 1.x stack for a hub's: ${out}"; exit 1; fi
+          grep -q 'database volume of a DockerMaster 1.x stack exists: ci_legacy_internal-mariadb$' <<< "$out" || { echo "::error::no notice about the database volume of a 1.x stack: ${out}"; exit 1; }
+          [ ! -e .other-hub-volumes ]
+          ./docker stop
+          docker volume rm ci_other_internal-mariadb ci_third_internal-mariadb ci_legacy_internal-mariadb ci_legacy_internal-redis >/dev/null

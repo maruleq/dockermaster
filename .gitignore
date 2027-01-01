@@ -1,0 +1,84 @@
+# DockerMaster — files that belong to one machine and stay out of the repository.
+
+# Local configuration: holds the database root password.
+.env
+.env.*
+!.env.example
+
+# The hub's certificate authority, its key and every certificate it has signed.
+certs/
+
+# Routes and certificate entries written by ./docker route-add and cert-add
+# (traefik/dynamic/tls.yml is part of the repository).
+traefik/dynamic/route-*.yml
+traefik/dynamic/cert-*.yml
+
+# Project containers stopped by ./docker stop, waiting for the next start, and a notice that
+# ./docker start keeps until it has shown it.
+.stopped-projects
+.other-hub-volumes
+
+# Compose additions for this machine only.
+docker-compose.override.yml
+docker-compose.local.yml
+
+# Database dumps (./docker db-dump), plain and compressed, its unfinished files, and database
+# files of other kinds.
+*.sql
+*.gz
+*.dump
+.part.*
+*.sqlite
+*.db
+
+# Archives: a backup packed in this directory may hold dumps and the CA key.
+*.zip
+*.tar
+*.tgz
+*.7z
+*.rar
+*.xz
+*.txz
+*.bz2
+*.tbz2
+*.zst
+
+# Keys and certificates saved outside certs/.
+*.key
+*.pem
+*.crt
+*.cer
+*.der
+*.p12
+*.pfx
+*.pub
+id_rsa*
+*.secret
+secrets/
+.secrets/
+ssl/
+
+# Temporary files, logs and backup copies.
+*.tmp
+*.log
+*.bak
+*.backup
+*~
+
+# Editors and operating systems.
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local data of AI coding assistants.
+.claude/
+
+# Private notes.
+PRIVATE.md
+TODO.md
+NOTES.md
+.notes/

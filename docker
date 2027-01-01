@@ -1,0 +1,2231 @@
+#!/bin/bash
+set -euo pipefail
+VERSION="2.5.0"
+
+# The hub is shared by many projects, so the script is sometimes called from outside its own
+# directory (e.g. ../dockermaster/docker db-dump from a project directory). Compose, .env
+# and the hub's directories require working in the repo directory, but paths given by the
+# user are relative to the place the script was called from.
+CALLER_PWD="${PWD}"
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+readonly HUB_NETWORK="devnet"
+# The hub's Compose project name (name: in docker-compose.yml).
+readonly HUB_PROJECT="dockermaster"
+# Hub 1.x services that 2.x no longer defines.
+readonly LEGACY_SERVICES=(web redis)
+readonly DB_CONTAINER="dockermaster_mariadb"
+readonly TRAEFIK_CONTAINER="dockermaster_traefik"
+# Every container_name of docker-compose.yml (CI checks that the two lists agree). By these fixed
+# names a hub is found even when it is not this project's — see _require_hub_project.
+readonly HUB_CONTAINERS=(dockermaster_socket_proxy dockermaster_traefik dockermaster_mariadb dockermaster_phpmyadmin dockermaster_mailpit)
+readonly CERT_DIR="./certs"
+# Certificates for additional domains (./docker cert-add, route-add, start) — one per domain.
+readonly DOMAIN_CERT_DIR="${CERT_DIR}/domains"
+# Present from the moment a new CA is created until the user has been told how to trust it.
+readonly CA_TRUST_PENDING="${CERT_DIR}/.ca-trust-pending"
+# Present from the moment a new main certificate is in place until Traefik has been restarted.
+readonly RELOAD_PENDING="${CERT_DIR}/.reload-pending"
+# Database volumes of a hub under another Compose project name, noted by the start that is about
+# to create this hub's own volume — kept until a start gets as far as saying it (see start_action).
+readonly OTHER_HUB_VOLUMES_FILE="./.other-hub-volumes"
+# A certificate with less than this many seconds left (30 days) is issued again by start.
+readonly CERT_RENEW_MARGIN=2592000
+readonly ROUTES_DIR="./traefik/dynamic"
+# Project containers stopped by ./docker stop, to be resumed on start.
+readonly STOPPED_PROJECTS_FILE="./.stopped-projects"
+# Names put into the certificate. A wildcard covers exactly one level, and
+# browsers reject *.localhost, so projects get domains one level lower
+# (<project>.sf.localhost, <project>.wp.localhost), and the hub's tools are listed explicitly.
+readonly CERT_DOMAINS="localhost *.sf.localhost *.wp.localhost traefik.localhost pma.localhost mail.localhost"
+
+# The password from .env.example. It is public, so it must not protect a real database.
+readonly PLACEHOLDER_ROOT_PASSWORD="CHANGE_ME_STRONG_PASSWORD"
+# The volume with MariaDB's data directory (Compose project name + the volume's key).
+readonly DB_VOLUME_KEY="internal-mariadb"
+readonly DB_VOLUME="${HUB_PROJECT}_${DB_VOLUME_KEY}"
+
+# Messages added since 2.4.6 are written in English; the older ones follow in a later release.
+_error_en() {
+  echo -e "\033[41m\033[97m ERROR \033[0m $*" >&2
+}
+
+_warning_en() {
+  echo -e "\033[43m\033[30m WARNING \033[0m $*" >&2
+}
+
+# .env is read twice: by this script (source, below) and by Docker Compose, and the two follow
+# different rules. `abc$def` aborts the script, `abc def` runs `def` as a command, and
+# `Pa$$word` gives the script one password and MariaDB another. So only the forms that both
+# read identically are accepted:
+#   KEY=value     letters, digits and _ @ % + = : , . / ! ^ # -
+#   KEY='value'   anything except a single quote, taken literally; no backslash at the very
+#                 end, because Compose reads \' as an escaped quote and the value runs on
+#   KEY="value"   anything except " $ ` and \
+# A comment may follow a value: after a quoted one behind any whitespace, after an unquoted
+# one only behind a space, and never after an empty one — Compose reads `KEY= # note` as the
+# value "# note" and keeps a tab-separated comment as part of the value.
+# Every other line is reported by number and key. The value itself is never printed.
+_check_env_file() {
+  # C locale: the ranges below mean ASCII only, whatever the system language is.
+  # [[:blank:]] is a space or a tab, the only characters the shell splits words on. A form feed
+  # or a vertical tab would count as whitespace in general, pass the check, and then make
+  # `source` report the whole line — value included — as a command it cannot find.
+  local LC_ALL=C
+  local file="$1" line key value reason n=0 bad=0 crlf=0 crlf_first=0
+  local quoted_tail_re='[[:blank:]]*([[:blank:]]#.*)?'
+  local bare_re='^[A-Za-z0-9_@%+=:,./!^#-]*[[:blank:]]*$'
+  local bare_comment_re='^[A-Za-z0-9_@%+=:,./!^#-]+[[:blank:]]* #.*$'
+  local single_re="^'([^']*[^'\\\\])?'${quoted_tail_re}\$"
+  local double_re="^\"[^\"\$\`\\\\]*\"${quoted_tail_re}\$"
+  while IFS= read -r line || [ -n "${line}" ]; do
+    n=$((n + 1))
+    reason=""
+    key=""
+    # Windows line endings are reported once for the whole file, below; the rest of the line
+    # is still checked, so one run names everything there is to fix.
+    if [[ "${line}" == *$'\r' ]]; then
+      crlf=$((crlf + 1))
+      [ "${crlf_first}" != "0" ] || crlf_first="${n}"
+      line="${line%$'\r'}"
+    fi
+    if [ "${n}" = "1" ] && [[ "${line}" == $'\xef\xbb\xbf'* ]]; then
+      reason="the file starts with a byte order mark (BOM), which the shell reads as part of the first line. Save the file as UTF-8 without BOM"
+    elif [[ "${line}" =~ ^[[:blank:]]*(#.*)?$ ]]; then
+      continue
+    elif [[ "${line}" =~ ^[[:blank:]]*(export[[:blank:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      key="${BASH_REMATCH[2]}"
+      value="${BASH_REMATCH[3]}"
+      case "${value}" in
+        \'*)
+          [[ "${value}" =~ ${single_re} ]] \
+            || reason="a value in single quotes must end with a single quote, cannot contain one and cannot end with a backslash" ;;
+        \"*)
+          [[ "${value}" =~ ${double_re} ]] \
+            || reason="a value in double quotes cannot contain \" \$ \` or \\\\. Use single quotes: \033[1m${key}='...'\033[0m" ;;
+        *)
+          if [[ "${value}" =~ ^[[:blank:]]+# ]]; then
+            reason="a comment right after an empty value is read as the value by Docker Compose. Move the comment to a line of its own"
+          elif [[ ! "${value}" =~ ${bare_re} ]] && [[ ! "${value}" =~ ${bare_comment_re} ]]; then
+            reason="the value contains a character that needs quoting (a space, \$, &, ;, a quote, a backslash and the like). Use single quotes: \033[1m${key}='...'\033[0m"
+          fi ;;
+      esac
+    else
+      reason="not a KEY=value line"
+    fi
+    [ -n "${reason}" ] || continue
+    bad=1
+    _error_en "\033[1m.env\033[0m line ${n}${key:+ (\033[1m${key}\033[0m)}: ${reason}"
+  done < "${file}"
+  if [ "${crlf}" -gt 0 ]; then
+    bad=1
+    _error_en "\033[1m.env\033[0m has Windows line endings (CRLF) on ${crlf} of its lines, the first is line ${crlf_first}. Convert the file: \033[1msed -i 's/\\\\r\$//' .env\033[0m"
+  fi
+  if [ "${bad}" = "1" ]; then
+    echo -e "Nothing was started. This script and Docker Compose read \033[1m.env\033[0m separately, so only values both read the same way are accepted — see \033[1mdocs/configuration.md\033[0m." >&2
+    return 1
+  fi
+}
+
+# Only the commands that work on the hub read .env. The help, the version and a mistyped command
+# must also work in a fresh clone, before .env exists, and with a line in it that needs fixing.
+# The list names every command of the dispatch at the end of the file.
+ENV_LOADED=0
+case "${1:-}" in
+  start|stop|status|db-create|db-list|db-dump|db-import|db-drop|route-add|route-remove|cert|cert-add|cert-remove)
+    if [ ! -f .env ]; then
+      echo -e "\033[41m\033[97m BŁĄD \033[0m Nie znaleziono pliku .env. Skopiuj \033[1m.env.example\033[0m do \033[1m.env\033[0m i uzupełnij konfigurację." >&2
+      exit 1
+    fi
+    _check_env_file .env || exit 1
+    # shellcheck disable=SC1091
+    source .env
+    ENV_LOADED=1 ;;
+esac
+
+# Fallbacks for fields whose absence can be sensibly assumed. With set -u, referencing
+# an unset variable aborts the script, and the user's .env doesn't have to have
+# every field — without this, a trimmed-down .env crashed the script with no explanation.
+# (Compose still needs the image versions of Traefik, MariaDB, Mailpit and phpMyAdmin from
+# .env: docker-compose.yml has no default for them.)
+VERSION_MARIADB="${VERSION_MARIADB:-11.8.10}"
+FORWARD_HTTP_PORT="${FORWARD_HTTP_PORT:-80}"
+FORWARD_HTTPS_PORT="${FORWARD_HTTPS_PORT:-443}"
+FORWARD_DB_PORT="${FORWARD_DB_PORT:-3306}"
+FORWARD_MAILPIT_PORT="${FORWARD_MAILPIT_PORT:-1025}"
+
+# A field for which a silent fallback would be harmful: an empty root password would
+# lead to a hard-to-diagnose error somewhere in the middle of the script's work.
+# Better to report it right away and by name.
+if [ "${ENV_LOADED}" = "1" ] && [ -z "${DB_ROOT_PASSWORD:-}" ]; then
+  echo -e "\033[41m\033[97m BŁĄD \033[0m Brakuje wymaganego pola w \033[1m.env\033[0m:\033[1m DB_ROOT_PASSWORD\033[0m" >&2
+  echo -e "Uzupełnij je (wzór w \033[1m.env.example\033[0m) i spróbuj ponownie." >&2
+  exit 1
+fi
+
+_error() {
+  echo -e "\033[41m\033[97m BŁĄD \033[0m $*" >&2
+}
+
+# Every Compose call for the hub goes through here. Compose lets variables from the caller's
+# shell override docker-compose.yml, and a shell prepared for another project (direnv, an export
+# copied from a tutorial) has them set: with COMPOSE_PROJECT_NAME=myapp, `start` built a second,
+# empty hub on new volumes and `db-list` showed no databases; COMPOSE_FILE pointed the hub's
+# commands at another project's file. So the project name is always the hub's, and the variables
+# that choose the Compose file, its profiles and the .env file are dropped — as is
+# COMPOSE_REMOVE_ORPHANS, with which Compose refuses the COMPOSE_IGNORE_ORPHANS that `start` sets.
+# A docker-compose.override.yml next to docker-compose.yml is still read.
+_compose() {
+  env -u COMPOSE_FILE -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES -u COMPOSE_DISABLE_ENV_FILE \
+    -u COMPOSE_REMOVE_ORPHANS COMPOSE_PROJECT_NAME="${HUB_PROJECT}" docker compose "$@"
+}
+
+# What a command needs from the machine, checked before it does anything. Without the check a
+# missing tool showed up as "command not found" from the middle of the script, as the usage text
+# of the Docker CLI, or — for openssl, whose output is discarded — as no message at all.
+_require_docker() {
+  local err
+  if ! command -v docker >/dev/null 2>&1; then
+    _error_en "The \033[1mdocker\033[0m command was not found."
+    echo -e "Start Docker Desktop and turn on its WSL integration for this distribution (Settings → Resources → WSL integration) — step 3 of \033[1mdocs/installation.md\033[0m." >&2
+    return 1
+  fi
+  if ! docker compose version >/dev/null 2>&1; then
+    _error_en "Docker Compose v2 (\033[1mdocker compose\033[0m) is not available."
+    echo -e "It comes with Docker Desktop: turn on its WSL integration for this distribution — step 3 of \033[1mdocs/installation.md\033[0m." >&2
+    return 1
+  fi
+  if ! err=$(docker version --format '{{.Server.Version}}' 2>&1 >/dev/null); then
+    _error_en "Docker does not answer. It said:"
+    printf '%s\n' "${err}" >&2
+    if [[ "${err}" == *"ermission denied"* ]]; then
+      echo -e "Your user is not allowed to use Docker's socket: it is not in the \033[1mdocker\033[0m group, or it was added after this terminal was opened." >&2
+    else
+      echo -e "Is Docker Desktop running? Start it, wait until it is ready and try again." >&2
+    fi
+    return 1
+  fi
+}
+
+# A hub first started while COMPOSE_PROJECT_NAME was set in the shell was created under that
+# project name: its containers carry it in their labels and its volumes in their names. _compose
+# always uses HUB_PROJECT, so such a hub is not recognized any more — stop would take its
+# containers for project containers, and start would collide with their names. The commands that
+# manage the hub stop here instead and say where the way to move it is described. db-* reach the
+# database by its container name and keep working, for a dump before the move. Every container of
+# the hub is looked at: some of such a hub may have been removed by hand, and the rest would
+# still be taken for project containers.
+_require_hub_project() {
+  local rows name project
+  local -a filters=()
+  for name in "${HUB_CONTAINERS[@]}"; do
+    filters+=(--filter "name=^${name}\$")
+  done
+  # docker ps, not docker container inspect: a container that does not exist is then an empty
+  # answer and not an error, so an error always means the question went unanswered. Going on
+  # after one would let stop take the other hub's containers for project containers.
+  if ! rows=$(docker ps -a "${filters[@]}" \
+    --format '{{.Names}}{{"\t"}}{{.Label "com.docker.compose.project"}}' 2>&1); then
+    _error_en "Could not check which Compose project the hub's containers belong to. Docker said:"
+    printf '%s\n' "${rows}" >&2
+    echo "Nothing was changed. Is Docker running?" >&2
+    return 1
+  fi
+  while IFS=$'\t' read -r name project; do
+    if [ -z "${project}" ] || [ "${project}" = "<no value>" ] || [ "${project}" = "${HUB_PROJECT}" ]; then
+      continue
+    fi
+    printf '\033[41m\033[97m ERROR \033[0m This hub was created under the Compose project name \033[1m%s\033[0m, not \033[1m%s\033[0m.\n' \
+      "$(_plain "${project}")" "${HUB_PROJECT}" >&2
+    echo -e "It was first started with \033[1mCOMPOSE_PROJECT_NAME\033[0m set in the shell. The script no longer follows that variable, so it cannot manage this hub. Nothing was changed. Move the hub as described in \"A hub created under another project name\" in \033[1mdocs/configuration.md\033[0m." >&2
+    return 1
+  done <<< "${rows}"
+}
+
+# Whether the Docker volume $1 exists: 0 — it does, 1 — Docker answered "no such volume", 2 — the
+# question went unanswered (Docker not running, no access to its socket); Docker's error is then
+# in VOLUME_ERR. Only the first two are answers: a failed inspection alone does not show that a
+# volume is gone. Called as `_volume_state x || state=$?` — errexit would end the script on 1.
+VOLUME_ERR=""
+_volume_state() {
+  if VOLUME_ERR=$(docker volume inspect "$1" 2>&1 >/dev/null); then
+    return 0
+  fi
+  [[ "${VOLUME_ERR}" == *"o such volume"* ]] && return 1
+  return 2
+}
+
+_require_openssl() {
+  command -v openssl >/dev/null 2>&1 && return 0
+  _error_en "The \033[1mopenssl\033[0m command was not found. The hub signs its certificates and generates passwords with it."
+  echo -e "Install it: \033[1msudo apt install -y openssl\033[0m — step 4 of \033[1mdocs/installation.md\033[0m." >&2
+  return 1
+}
+
+# Whether $1 matches the extended regular expression $2, in the C locale. Names of databases and
+# domains are checked with ranges such as [a-z0-9]; in a UTF-8 locale of a system language those
+# ranges also take in letters like ł or é, and the hub then created a database called łódka and
+# signed a certificate for café.localhost, a name no browser asks for (it sends xn--caf-dma).
+# In the C locale a range means ASCII only, whatever the language of the system.
+_matches() {
+  local LC_ALL=C
+  [[ "$1" =~ $2 ]]
+}
+
+# For the name of something that already exists: the check above, or the same one in the locale
+# of the system, as earlier releases made it. A database or a route they created under a UTF-8
+# locale (łódka, café.localhost) must still be dumped and removed; nothing new gets such a name.
+# Both, not the system locale alone: there a range can also be narrower than ASCII ([a-z] has
+# no i in tr_TR.UTF-8 with some C libraries), and a name accepted above would then be one that
+# could not be removed.
+_matches_as_before() {
+  _matches "$1" "$2" || [[ "$1" =~ $2 ]]
+}
+
+# A domain under .localhost: labels of lowercase letters, digits and hyphens.
+readonly HOST_RE='[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.localhost$'
+readonly DB_NAME_RE='^[a-z][a-z0-9_]{0,47}$'
+
+# Text that comes from outside the hub (a container label), made safe to print: a control
+# character in it could recolor the terminal, move the cursor or change the window title. Each one
+# becomes a question mark — the C0 set and DEL byte by byte, the C1 set in its UTF-8 form.
+_plain() {
+  local LC_ALL=C s="$1"
+  s=${s//[[:cntrl:]]/?}
+  s=${s//$'\xc2'[$'\x80'-$'\x9f']/?}
+  printf '%s' "${s}"
+}
+
+_spin() {
+  local pid=$1
+  local msg="${2:-}"
+  local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+  local i=0
+  while kill -0 "$pid" 2>/dev/null; do
+    printf "\r  \033[93m%s\033[0m  %s" "${frames[$((i % 10))]}" "$msg"
+    i=$((i + 1))
+    sleep 0.1
+  done
+  printf "\r\033[2K"
+}
+
+_confirm() {
+  local answer
+  # shellcheck disable=SC2162
+  read -p "$1 (y/n): " answer
+  [ "$answer" = "y" ]
+}
+
+# A path given by the user, relative to the directory the script was called from.
+_caller_path() {
+  case "$1" in
+    /*) printf '%s' "$1" ;;
+    *)  printf '%s' "${CALLER_PWD}/$1" ;;
+  esac
+}
+
+# Password for a project account. From a cryptographic generator (openssl is required
+# for the certificates anyway), not from $RANDOM — that one is predictable, and the accounts
+# keep apart the databases of projects on one network. 24 hex characters is 96 bits.
+_generate_password() {
+  openssl rand -hex 12
+}
+
+# Encodes a value for insertion into a URL (RFC 3986). LC_ALL=C makes the loop walk
+# over bytes, so multibyte characters are encoded byte by byte, as they should be.
+_urlencode() {
+  local LC_ALL=C
+  local s="$1" out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "${c}" in
+      [A-Za-z0-9._~-]) out+="${c}" ;;
+      *) printf -v c '%%%02X' "'${c}"; out+="${c}" ;;
+    esac
+  done
+  printf '%s' "${out}"
+}
+
+# The address behind Traefik, with a port when the hub's HTTPS isn't on the default 443.
+_https_url() {
+  if [ "${FORWARD_HTTPS_PORT}" = "443" ]; then
+    printf 'https://%s' "$1"
+  else
+    printf 'https://%s:%s' "$1" "${FORWARD_HTTPS_PORT}"
+  fi
+}
+
+# ---------------------------------------
+# NETWORK AND CERTIFICATE
+
+_ensure_network() {
+  docker network inspect "${HUB_NETWORK}" &>/dev/null || docker network create "${HUB_NETWORK}" >/dev/null
+}
+
+# Our own CA instead of a self-signed certificate: the CA is imported into the system once,
+# and the server certificate can then be replaced (./docker cert) without clicking
+# through browser exceptions again. Returns an error when it could not be created; the caller
+# reports it (_print_ca_failed).
+_generate_ca() {
+  mkdir -p "${CERT_DIR}" || return 1
+  # nameConstraints: the CA may sign only names under .localhost, and no IP address at all
+  # (a DNS-only constraint leaves IP identities open). The CA key sits on disk unencrypted,
+  # so even if it leaks it can't be used to impersonate a real domain or a host by its address.
+  # The hub never puts an IP address in a certificate (see _sign_cert).
+  # The CN carries the creation time: in the Windows certificate store a regenerated CA must be
+  # distinguishable from the one it replaces, which would otherwise share its name.
+  # Both files are created next to their final places and moved there once complete, as in
+  # _sign_cert: a full disk used to leave an empty ca.crt, which every later command took for the
+  # hub's CA and failed on, even with space freed.
+  # Whatever an interrupted run left under those names goes first: after sudo it belongs to root,
+  # and openssl could not write over it.
+  rm -f "${CERT_DIR}/ca.key.tmp" "${CERT_DIR}/ca.crt.tmp" "${CA_TRUST_PENDING}" 2>/dev/null || return 1
+  openssl req -x509 -new -nodes -newkey rsa:4096 -sha256 -days 3650 \
+    -keyout "${CERT_DIR}/ca.key.tmp" -out "${CERT_DIR}/ca.crt.tmp" \
+    -subj "/O=DockerMaster/CN=DockerMaster Local Dev CA $(date '+%Y-%m-%d %H:%M:%S')" \
+    -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -addext "nameConstraints=critical,permitted;DNS:localhost,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0" 2>/dev/null || return 1
+  chmod 600 "${CERT_DIR}/ca.key.tmp" || return 1
+  _new_pair_ok "${CERT_DIR}/ca" || return 1
+  # Until the notice about trusting this CA has been shown (_print_new_ca_notice): a first start
+  # that creates the CA and then fails, e.g. on a busy port 80, never gets as far as showing it.
+  : > "${CA_TRUST_PENDING}" || return 1
+  mv -f "${CERT_DIR}/ca.key.tmp" "${CERT_DIR}/ca.key" && mv -f "${CERT_DIR}/ca.crt.tmp" "${CERT_DIR}/ca.crt"
+}
+
+# Whether the certificate $1 and the key $2 are complete and belong together. The empty password
+# keeps openssl from asking for one when the key is encrypted: Traefik could not use it either.
+_pair_ok() {
+  local public
+  public=$(openssl x509 -noout -pubkey -in "$1" 2>/dev/null) || return 1
+  [ -n "${public}" ] && [ "${public}" = "$(openssl pkey -pubout -passin pass: -in "$2" 2>/dev/null)" ]
+}
+
+# The same for a pair just written as $1.crt.tmp and $1.key.tmp. The exit code of openssl does
+# not tell: when the disk is full it may end with 0 and leave an empty or cut-off file, which
+# would then replace a certificate that works.
+_new_pair_ok() {
+  _pair_ok "$1.crt.tmp" "$1.key.tmp"
+}
+
+# Whether Traefik can serve the certificate $1.crt with the key $1.key: the current CA signed it,
+# it has not expired and the key belongs to it — after a copy restored by half, or a replacement
+# cut off between the two files, it does not. A key this user may not read (the hub was once run
+# with sudo) is not held against it: Traefik runs as root and can. Only the hub's own CA counts,
+# not the system's: an earlier CA of the hub may have been added there.
+_cert_usable() {
+  SSL_CERT_FILE=/dev/null SSL_CERT_DIR=/dev/null openssl verify -CAfile "${CERT_DIR}/ca.crt" "$1.crt" >/dev/null 2>&1 || return 1
+  [ -s "$1.key" ] || return 1
+  [ ! -r "$1.key" ] || _pair_ok "$1.crt" "$1.key"
+}
+
+# Whether the hub has a CA. An empty file is none: see _generate_ca. Neither is a CA that has
+# expired: it still signs, but the browser accepts nothing it has signed. One openssl cannot read
+# counts as a CA — replacing it unasked could throw away one the user trusts.
+_have_ca() {
+  [ -s "${CERT_DIR}/ca.crt" ] && [ -s "${CERT_DIR}/ca.key" ] || return 1
+  openssl x509 -noout -in "${CERT_DIR}/ca.crt" >/dev/null 2>&1 || return 0
+  openssl x509 -checkend 0 -noout -in "${CERT_DIR}/ca.crt" >/dev/null 2>&1
+}
+
+# $1 — what to do once the cause is gone.
+_print_cert_dir_hint() {
+  echo -e "Check that \033[1m${CERT_DIR}\033[0m belongs to you and the disk is not full, then $1 (see \"A certificate cannot be created\" in \033[1mdocs/troubleshooting.md\033[0m)." >&2
+}
+
+_print_ca_failed() {
+  _error_en "The hub's CA could not be created, and without it no certificate can be issued."
+  _print_cert_dir_hint "run the command again"
+}
+
+# Server certificate signed by the hub's CA. $1 — path without extension (.crt and .key
+# are created), $2 — space-separated names, $3 — CN. Returns an error when it was not created.
+_sign_cert() {
+  local base="$1" names="$2" cn="$3" san="" domain
+  # An expired CA that could not be replaced (_ensure_certs) would still sign.
+  _have_ca || return 1
+  # No glob expansion: *.myapp.localhost is a name, not a file pattern.
+  set -f
+  for domain in ${names}; do
+    san="${san:+${san},}DNS:${domain}"
+  done
+  set +f
+
+  # The new key and certificate are created next to the old ones and replace them together, only
+  # once both succeeded — a failed issuance doesn't leave a key that doesn't match the certificate.
+  # As in _generate_ca: an interrupted run with sudo leaves files openssl could not write over.
+  rm -f "${base:?}.key.tmp" "${base:?}.csr" "${base:?}.crt.tmp" 2>/dev/null || return 1
+  openssl req -new -nodes -newkey rsa:2048 \
+    -keyout "${base}.key.tmp" -out "${base}.csr" \
+    -subj "/O=DockerMaster/CN=${cn}" 2>/dev/null || return 1
+  chmod 600 "${base}.key.tmp"
+  # 825 days is the longest server certificate validity browsers accept. The serial number is
+  # random and given here instead of being kept in certs/ca.srl: a full disk could leave that
+  # file empty, and then nothing could be signed any more, even with space freed.
+  openssl x509 -req -sha256 -days 825 \
+    -in "${base}.csr" -out "${base}.crt.tmp" \
+    -CA "${CERT_DIR}/ca.crt" -CAkey "${CERT_DIR}/ca.key" -set_serial "0x$(openssl rand -hex 16)" \
+    -extfile <(printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=%s\n' "${san}") 2>/dev/null || return 1
+  _new_pair_ok "${base}" || return 1
+  rm -f "${base:?}.csr"
+  # -f: in a terminal mv asks before it replaces a file this user may not write, such as a key
+  # left by a run with sudo, and start would stop and wait for the answer.
+  mv -f "${base}.key.tmp" "${base}.key" && mv -f "${base}.crt.tmp" "${base}.crt"
+}
+
+_generate_cert() {
+  _sign_cert "${CERT_DIR}/dev" "${CERT_DOMAINS}" localhost || return 1
+  # Should the restart fail, the next command finds a certificate that is in order and would
+  # have no reason to restart Traefik, which would serve the old one until it expires.
+  { : > "${RELOAD_PENDING}"; } 2>/dev/null || true
+}
+
+_main_cert_valid() {
+  _cert_usable "${CERT_DIR}/dev"
+}
+
+_print_ca_hint() {
+  echo -e "Aby przeglądarka ufała adresom \033[1mhttps://…localhost\033[0m, dodaj CA huba do zaufanych (jednorazowo):"
+  if command -v wslpath &>/dev/null; then
+    # The browser runs on the Windows side, so the CA has to go into the Windows store.
+    # The command must be pasteable into bash: path in single quotes, because in double quotes
+    # bash turns \\ into \ and makes \\wsl.localhost\… into a path Windows can't find.
+    # printf with %s, not echo -e — that would interpret backslashes as escape sequences.
+    local win sq="'"
+    win=$(wslpath -w "${CERT_DIR}/ca.crt")
+    # A single quote in the path itself (rare, but possible) is written as '\''.
+    win=${win//${sq}/${sq}\\${sq}${sq}}
+    printf "  \033[1mcertutil.exe -user -addstore Root '%s'\033[0m\n" "${win}"
+    echo -e "Firefox ma własny magazyn: Ustawienia → Certyfikaty → Organy certyfikacji → Importuj."
+  else
+    printf '  plik: \033[1m%s\033[0m\n' "$(pwd)/${CERT_DIR#./}/ca.crt"
+  fi
+}
+
+_print_cert_renewed() {
+  echo -e "\033[92m✔\033[0m The hub's main certificate had less than 30 days left and was issued again. The browser needs nothing new."
+}
+
+_print_cert_unusable() {
+  _error_en "The hub has no working main certificate, and a new one could not be issued. HTTPS fails for the hub's own addresses and for every \033[1m*.sf.localhost\033[0m and \033[1m*.wp.localhost\033[0m address."
+  _print_cert_dir_hint "run \033[1m./docker cert\033[0m"
+}
+
+_print_cert_renew_failed() {
+  _warning_en "The hub's main certificate expires in less than 30 days and could not be issued again. Try \033[1m./docker cert\033[0m."
+}
+
+# Sets CERT_CREATED=1 when the certificate was just created — then the CA hint is worth
+# showing. A variable instead of an exit code: a function called in a condition runs with
+# errexit disabled, and a failed openssl would go unnoticed.
+# CA_CREATED=1 when the CA itself is new (the user has to trust it); RELOAD_FAILED=1 when Traefik
+# could not be restarted to serve the new certificates — the command then ends with an error.
+# CERT_RENEWED=1 when the main certificate was replaced because it was about to expire,
+# CERT_RENEW_FAILED=1 when that was due and did not work. CERT_UNUSABLE=1 when one could not be
+# issued and there is none that works (see _cert_usable).
+CERT_CREATED=0
+CA_CREATED=0
+RELOAD_FAILED=0
+CERT_RENEWED=0
+CERT_RENEW_FAILED=0
+CERT_UNUSABLE=0
+# --no-reload: the caller restarts Traefik and reports what happened to the main certificate
+# itself (start, to show it after the summary, which clears the screen).
+# Returns an error only when there is no CA and none could be created.
+_ensure_certs() {
+  local new_ca=0 new_cert=0 due=""
+  if ! _have_ca; then
+    if _generate_ca; then
+      CERT_CREATED=1
+      CA_CREATED=1
+      new_ca=1
+    elif [ -s "${CERT_DIR}/ca.crt" ] && [ -s "${CERT_DIR}/ca.key" ]; then
+      # There is one, expired: HTTPS is broken, which is no reason to keep the hub down.
+      CERT_UNUSABLE=1
+      [ "${1:-}" = "--no-reload" ] || _print_cert_unusable
+      return 0
+    else
+      _print_ca_failed
+      return 1
+    fi
+  fi
+  if [ "${new_ca}" = "1" ] || [ ! -f "${CERT_DIR}/dev.crt" ] || [ ! -f "${CERT_DIR}/dev.key" ]; then
+    due=new
+  # The main certificate lasts 825 days and only ./docker cert used to replace it: once it
+  # expired, every address of the hub and every *.sf.localhost and *.wp.localhost address
+  # failed in the browser.
+  elif ! openssl x509 -checkend "${CERT_RENEW_MARGIN}" -noout -in "${CERT_DIR}/dev.crt" >/dev/null 2>&1; then
+    due=renewal
+  # In date and still of no use: signed by a CA the hub no longer has (a new one was created, or
+  # put in place by hand, and this certificate was not issued again then), or its key is another.
+  elif ! _main_cert_valid; then
+    due=new
+  fi
+  # A failed issuance does not end the command here: only HTTPS is affected, and start still has
+  # a database and the projects to bring up. When the old certificate still works, it serves
+  # until it expires, and a warning is enough. When there is none to serve — it has expired,
+  # cannot be read or has another key — it is an error, and the command ends with a non-zero
+  # code, as for a domain certificate that could not be issued.
+  if [ -n "${due}" ]; then
+    if _generate_cert; then
+      CERT_CREATED=1
+      new_cert=1
+      [ "${due}" = "new" ] || CERT_RENEWED=1
+    elif [ "${due}" = "renewal" ] && _main_cert_valid; then
+      CERT_RENEW_FAILED=1
+      [ "${1:-}" = "--no-reload" ] || _print_cert_renew_failed
+    else
+      CERT_UNUSABLE=1
+      [ "${1:-}" = "--no-reload" ] || _print_cert_unusable
+    fi
+  fi
+  # Certificates signed by the old CA will no longer be accepted by the browser — including those
+  # for domains whose projects aren't running right now.
+  if [ "${new_ca}" = "1" ]; then
+    _reissue_domain_certs >/dev/null || true
+  fi
+  # A running Traefik would keep serving the old certificates — signed by a CA the user may
+  # remove from Windows next. A failed restart is reported but doesn't stop the caller.
+  if { [ "${new_cert}" = "1" ] || [ -f "${RELOAD_PENDING}" ]; } && [ "${1:-}" != "--no-reload" ]; then
+    [ "${CERT_RENEWED}" = "0" ] || _print_cert_renewed
+    _reload_traefik || RELOAD_FAILED=1
+  fi
+}
+
+# After a new CA: how to trust it, and that the CA it replaces should go. A replaced CA stays
+# trusted in Windows until removed; older ones share its name, so removal goes by thumbprint.
+_print_new_ca_notice() {
+  echo ""
+  _print_ca_hint
+  echo "Jeśli w Windows jest starsze CA huba, usuń je po odcisku: docs/pl/https.md#usunięcie-ca-z-windows"
+  # In a certs/ that belongs to root it cannot be removed. That is no reason to end the command,
+  # which may have more to report.
+  rm -f "${CA_TRUST_PENDING}" 2>/dev/null \
+    || _warning_en "\033[1m${CA_TRUST_PENDING}\033[0m could not be removed, so this notice will come back. Check that \033[1m${CERT_DIR}\033[0m belongs to you (see \"A certificate cannot be created\" in \033[1mdocs/troubleshooting.md\033[0m)."
+}
+
+# Returns 1 when it isn't running and 2 when Docker did not answer.
+_traefik_running() {
+  local names
+  names=$(docker ps --format '{{.Names}}' 2>/dev/null) || return 2
+  grep -qx "${TRAEFIK_CONTAINER}" <<< "${names}"
+}
+
+_clear_reload_pending() {
+  rm -f "${RELOAD_PENDING}" 2>/dev/null \
+    || _warning_en "\033[1m${RELOAD_PENDING}\033[0m could not be removed, so every start will restart Traefik. Check that \033[1m${CERT_DIR}\033[0m belongs to you (see \"A certificate cannot be created\" in \033[1mdocs/troubleshooting.md\033[0m)."
+}
+
+# Traefik loads certificates at startup and when its configuration files change, not when only
+# a certificate file is swapped — hence a restart. Nothing to do when it isn't running; returns
+# an error (after printing it) when the restart fails.
+_reload_traefik() {
+  local state=0
+  _traefik_running || state=$?
+  if [ "${state}" -eq 1 ]; then
+    _clear_reload_pending
+  elif [ "${state}" -eq 2 ]; then
+    # cert and cert-add work without Docker. The marker stays for the next start.
+    _warning_en "Docker did not answer, so Traefik was not restarted. If it is running, it serves the new certificates after the next \033[1m./docker start\033[0m."
+  elif docker restart "${TRAEFIK_CONTAINER}" >/dev/null; then
+    _clear_reload_pending
+    echo -e "\033[92m✔\033[0m Traefik przeładowany"
+  else
+    _error "Nie udało się zrestartować Traefika — nowe certyfikaty poda dopiero po \033[1mdocker restart ${TRAEFIK_CONTAINER}\033[0m."
+    return 1
+  fi
+}
+
+# ---------------------------------------
+# CERTIFICATES FOR ADDITIONAL DOMAINS
+#
+# The main certificate covers *.sf.localhost and *.wp.localhost (a wildcard reaches one
+# level, and browsers reject *.localhost). Any other name under .localhost gets its own
+# certificate from the same CA: files in certs/domains/ and an entry in traefik/dynamic/,
+# which Traefik loads without a restart and serves by the name in the request (SNI).
+
+# Allowed name: under .localhost (only such names will the CA sign and only those does the
+# browser route to this machine on its own), optionally with a wildcard — but not bare *.localhost.
+_valid_cert_host() {
+  _matches "$1" "^(\\*\\.)?${HOST_RE}"
+}
+
+# File name for a domain: an asterisk is awkward in a file name and in the shell.
+_cert_stem() {
+  local host="$1"
+  [[ "${host}" == \*.* ]] && host="_wildcard.${host#\*.}"
+  printf '%s' "${host}"
+}
+
+_cert_file() {
+  printf '%s/cert-%s.yml' "${ROUTES_DIR}" "$(_cert_stem "$1")"
+}
+
+# Domain from a cert-*.yml file name (the inverse of _cert_stem).
+_cert_host_of() {
+  local host
+  host=$(basename "$1" .yml)
+  host=${host#cert-}
+  [[ "${host}" == _wildcard.* ]] && host="*.${host#_wildcard.}"
+  printf '%s' "${host}"
+}
+
+# Whether an additional domain certificate (wildcard too) is usable: there is an entry for
+# Traefik, and the certificate and its key can serve (_cert_usable).
+# The entry alone isn't enough — after deleting certs/ (or a new CA) it would remain, and HTTPS
+# for the domain would be broken. $2 — seconds the certificate must still have left (default 0).
+_domain_cert_valid() {
+  local host="$1" stem
+  stem=$(_cert_stem "${host}")
+  [ -f "$(_cert_file "${host}")" ] || return 1
+  _cert_usable "${DOMAIN_CERT_DIR}/${stem}" || return 1
+  openssl x509 -checkend "${2:-0}" -noout -in "${DOMAIN_CERT_DIR}/${stem}.crt" >/dev/null 2>&1
+}
+
+# Whether a non-wildcard name already has a certificate: main, its own, or a wildcard a level up.
+_cert_covers() {
+  local host="$1"
+  case "${host}" in
+    localhost|traefik.localhost|pma.localhost|mail.localhost) return 0 ;;
+  esac
+  _matches "${host}" '^[a-z0-9-]+\.(sf|wp)\.localhost$' && return 0
+  _domain_cert_valid "${host}" && return 0
+  [[ "${host}" == *.*.localhost ]] && _domain_cert_valid "*.${host#*.}" && return 0
+  return 1
+}
+
+# Issues a certificate for one name and hands it to Traefik. The Traefik entry is put in place
+# last, by mv — Traefik won't see an entry without a ready certificate. It is written first, next
+# to its place: if that fails, the old certificate stays. Traefik would not notice a new one
+# without a new entry, and the next start would find nothing left to do.
+_issue_domain_cert() {
+  local host="$1" stem cn
+  stem=$(_cert_stem "${host}")
+  mkdir -p "${DOMAIN_CERT_DIR}" || return 1
+  # CN is at most 64 characters, and a DNS name can be longer. Browsers check only the SAN
+  # anyway, so a long name is enough there, and the CN gets a fixed short name.
+  cn="${host}"
+  [ ${#cn} -le 64 ] || cn="DockerMaster"
+  rm -f "$(_cert_file "${host}").tmp" 2>/dev/null || return 1
+  cat > "$(_cert_file "${host}").tmp" <<YAML || return 1
+# Generated by ./docker — do not edit by hand. Remove with: ./docker cert-remove ${host}
+tls:
+  certificates:
+    - certFile: /etc/traefik/certs/domains/${stem}.crt
+      keyFile: /etc/traefik/certs/domains/${stem}.key
+YAML
+  if ! _sign_cert "${DOMAIN_CERT_DIR}/${stem}" "${host}" "${cn}"; then
+    rm -f "$(_cert_file "${host}").tmp"
+    return 1
+  fi
+  mv -f "$(_cert_file "${host}").tmp" "$(_cert_file "${host}")"
+}
+
+# Names from the Host() rules of running project containers and from routes to host apps.
+_project_hosts() {
+  local ids file
+  local -a list=()
+  if ids=$(_running_project_containers '{{.ID}}') && [ -n "${ids}" ]; then
+    mapfile -t list <<< "${ids}"
+    # shellcheck disable=SC2016 # backticks are part of the Host(`…`) rule, not a substitution
+    docker inspect -f '{{range $k, $v := .Config.Labels}}{{$k}}={{$v}}{{"\n"}}{{end}}' "${list[@]}" 2>/dev/null \
+      | grep -E '^traefik\.http\.routers\.[^=]+\.rule=' | grep -oP 'Host\(`\K[^`]+' || true
+  fi
+  for file in "${ROUTES_DIR}"/route-*.yml; do
+    [ -f "${file}" ] || continue
+    file=$(basename "${file}" .yml)
+    printf '%s\n' "${file#route-}"
+  done
+}
+
+# Issues missing certificates: for domains of running projects without a certificate and for
+# every saved domain whose certificate isn't usable or has less than CERT_RENEW_MARGIN left
+# (start is what renews them, so it does so before they expire). Prints one line per domain:
+# "ok<TAB>domain", "fail<TAB>domain", or "renewfail<TAB>domain" when a certificate that is still
+# valid could not be renewed — that one keeps working, so it is not an error. Returns an error
+# when at least one "fail" was printed — regardless of order.
+_issue_missing_certs() {
+  local kind host file rc=0
+  while IFS=$'\t' read -r kind host; do
+    [ -n "${host}" ] || continue
+    if _issue_domain_cert "${host}"; then
+      printf 'ok\t%s\n' "${host}"
+    elif [ "${kind}" = "renew" ]; then
+      printf 'renewfail\t%s\n' "${host}"
+    else
+      printf 'fail\t%s\n' "${host}"
+      rc=1
+    fi
+  done < <(
+    for file in "${ROUTES_DIR}"/cert-*.yml; do
+      [ -f "${file}" ] || continue
+      host=$(_cert_host_of "${file}")
+      if ! _domain_cert_valid "${host}"; then
+        printf 'new\t%s\n' "${host}"
+      elif ! _domain_cert_valid "${host}" "${CERT_RENEW_MARGIN}"; then
+        printf 'renew\t%s\n' "${host}"
+      fi
+    done
+    _project_hosts | sort -u | while read -r host; do
+      [ -n "${host}" ] && _valid_cert_host "${host}" && ! _cert_covers "${host}" && printf 'new\t%s\n' "${host}"
+    done | sort -u
+  )
+  return "${rc}"
+}
+
+# Reissues all saved additional domain certificates. Prints the result for each one;
+# returns an error when at least one failed, but doesn't stop at the first failure.
+_reissue_domain_certs() {
+  local file host rc=0
+  for file in "${ROUTES_DIR}"/cert-*.yml; do
+    [ -f "${file}" ] || continue
+    host=$(_cert_host_of "${file}")
+    if _issue_domain_cert "${host}"; then
+      echo -e "\033[92m✔\033[0m Certyfikat wystawiony dla: \033[1m${host}\033[0m"
+    else
+      _error "Nie udało się wystawić certyfikatu dla \033[1m${host}\033[0m."
+      rc=1
+    fi
+  done
+  return "${rc}"
+}
+
+cert_add_action() {
+  local host="${1:-}"
+  if [ -z "${host}" ]; then
+    _error "Podaj domenę, np. \033[1m./docker cert-add mojaapka.localhost\033[0m albo \033[1m./docker cert-add '*.mojaapka.localhost'\033[0m"
+    return 1
+  fi
+  if ! _valid_cert_host "${host}"; then
+    _error_en "Invalid domain \033[1m${host}\033[0m. Use lowercase letters, digits and hyphens, with .localhost at the end, e.g. myapp.localhost or *.myapp.localhost (browsers reject a bare *.localhost)."
+    return 1
+  fi
+  _ensure_certs
+  [ "${CA_CREATED}" = "0" ] || _print_new_ca_notice
+  if _domain_cert_valid "${host}"; then
+    echo -e "\033[92m✔\033[0m Certyfikat dla \033[1m${host}\033[0m już jest. Nowy wystawi \033[1m./docker cert\033[0m."
+    return "${RELOAD_FAILED}"
+  fi
+  if [[ "${host}" != \** ]] && _cert_covers "${host}"; then
+    echo -e "\033[92m✔\033[0m \033[1m${host}\033[0m jest już objęta certyfikatem huba."
+    return "${RELOAD_FAILED}"
+  fi
+  if ! _issue_domain_cert "${host}"; then
+    _error "Nie udało się wystawić certyfikatu dla \033[1m${host}\033[0m."
+    return 1
+  fi
+  if [ "${CERT_CREATED}" = "1" ]; then
+    echo -e "\033[92m✔\033[0m Certyfikat dla \033[1m${host}\033[0m wystawiony."
+  else
+    echo -e "\033[92m✔\033[0m Certyfikat dla \033[1m${host}\033[0m wystawiony — Traefik wczyta go sam, bez restartu."
+  fi
+  return "${RELOAD_FAILED}"
+}
+
+cert_remove_action() {
+  local host="${1:-}" stem
+  if [ -z "${host}" ]; then
+    _error "Podaj domenę, np. \033[1m./docker cert-remove mojaapka.localhost\033[0m"
+    return 1
+  fi
+  # An existing certificate: the name is checked as the release that issued it checked it.
+  if ! _matches_as_before "${host}" "^(\\*\\.)?${HOST_RE}" || [ ! -f "$(_cert_file "${host}")" ]; then
+    _error "Nie ma dodatkowego certyfikatu dla \033[1m${host}\033[0m. Lista: \033[1m./docker status\033[0m"
+    return 1
+  fi
+  stem=$(_cert_stem "${host}")
+  # The Traefik entry first: without it, Traefik stops reaching for the certificate files.
+  rm -f "$(_cert_file "${host}")"
+  rm -f "./certs/domains/${stem:?}.crt" "./certs/domains/${stem:?}.key"
+  echo -e "\033[92m✔\033[0m Usunięto certyfikat \033[1m${host}\033[0m"
+}
+
+# Additional certificates and project domains without a certificate — for ./docker status.
+_list_certs() {
+  local file host found=0
+  for file in "${ROUTES_DIR}"/cert-*.yml; do
+    [ -f "${file}" ] || continue
+    host=$(_cert_host_of "${file}")
+    # printf with %s for every name below: a name is data, and echo -e would act on a backslash
+    # sequence in it. Names from container labels are any text at all, hence _plain as well.
+    if _domain_cert_valid "${host}"; then
+      printf '  %s\n' "${host}"
+    else
+      printf '  \033[93m⚠\033[0m \033[1m%s\033[0m — certyfikatu brak, wygasł albo podpisało go inne CA: \033[1m./docker cert-add %s\033[0m\n' "${host}" "${host}"
+    fi
+    found=1
+  done
+  [ "${found}" = "1" ] || echo "  (brak — *.sf.localhost i *.wp.localhost obejmuje certyfikat główny)"
+  while read -r host; do
+    [ -n "${host}" ] || continue
+    if ! _valid_cert_host "${host}"; then
+      printf '  \033[93m⚠\033[0m \033[1m%s\033[0m — to nie jest poprawna nazwa .localhost (małe litery, cyfry i łącznik, na końcu .localhost): CA huba nie wystawi dla niej certyfikatu.\n' "$(_plain "${host}")"
+    elif ! _cert_covers "${host}"; then
+      printf '  \033[93m⚠\033[0m \033[1m%s\033[0m nie ma certyfikatu — \033[1m./docker cert-add %s\033[0m\n' "${host}" "${host}"
+    fi
+  done < <(_project_hosts | sort -u)
+}
+
+# ---------------------------------------
+# DATABASE
+
+# Escapes a value for a single-quoted SQL literal. Order matters:
+# backslash first, then the quote — the other way round we would double our own escapes.
+_sql_quote() {
+  local s=${1//\\/\\\\}
+  printf '%s' "${s//\'/\\\'}"
+}
+
+# The command-line client in the database container. The mariadb:11 image no longer has the
+# mysql/mysqldump aliases, so we ask for the mariadb-* names first.
+_db_client() {
+  docker exec "${DB_CONTAINER}" sh -c 'command -v mariadb || command -v mysql' 2>/dev/null || true
+}
+
+_db_dump_client() {
+  docker exec "${DB_CONTAINER}" sh -c 'command -v mariadb-dump || command -v mysqldump' 2>/dev/null || true
+}
+
+# The only way the root password reaches the database container: `docker exec -e MYSQL_PWD` with
+# no value takes it from this command's environment, so it never appears on a command line (and
+# in `ps`). Pass -i first to forward stdin.
+_root_exec() {
+  local -a opts=()
+  if [ "${1:-}" = "-i" ]; then
+    opts=(-i)
+    shift
+  fi
+  # ${opts[@]+…}: an empty array under set -u is an error in bash older than 4.4.
+  MYSQL_PWD="${DB_ROOT_PASSWORD}" docker exec ${opts[@]+"${opts[@]}"} -e MYSQL_PWD "${DB_CONTAINER}" "$@"
+}
+
+# Waits until the server accepts connections. On the first initialization of the
+# data directory it comes up noticeably later than the container itself starts.
+# $1 — client from _db_client. We use it rather than a hardcoded mariadb-admin
+# so that binary name detection lives in one place for the whole script.
+#
+# Returns 0 when the server accepts the root password, 1 when it did not answer in time and 2
+# when it refuses the password from .env — a wrong password must not look like a slow server.
+_wait_for_mariadb() {
+  local client="$1" tries="${2:-30}" i err
+  for ((i = 1; i <= tries; i++)); do
+    if err=$(_root_exec \
+               "${client}" -uroot --batch --skip-column-names -e 'SELECT 1' 2>&1 >/dev/null); then
+      return 0
+    fi
+    # "Access denied" over the socket also comes from the temporary server of the first
+    # initialization, where root has no password yet. That server does not listen on TCP, so
+    # the same refusal over TCP can only come from the real one.
+    if [[ "${err}" == *"Access denied"* ]]; then
+      err=$(_root_exec \
+              "${client}" -uroot --protocol=tcp --host=127.0.0.1 --batch -e 'SELECT 1' 2>&1 >/dev/null) || true
+      [[ "${err}" != *"Access denied"* ]] || return 2
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# Reports the result of _wait_for_mariadb ($1 — its exit code) when it is not a success.
+_report_db_wait() {
+  if [ "$1" = "2" ]; then
+    _error_en "MariaDB refuses the root password from \033[1m.env\033[0m."
+    echo -e "\033[1mDB_ROOT_PASSWORD\033[0m is applied only once, when the database is first created — changing it in \033[1m.env\033[0m later does not change it in the database." >&2
+    echo -e "Put the original password back in \033[1m.env\033[0m, or follow \"Changing the root password later\" in \033[1mdocs/configuration.md\033[0m." >&2
+  else
+    _error "MariaDB nie zaczęła przyjmować połączeń w wyznaczonym czasie."
+  fi
+}
+
+# Sets DB_CLIENT and guarantees that the server accepts connections. Unlike
+# version 1.x it doesn't start anything: db-* commands shouldn't silently bring up
+# half of the hub when it's stopped.
+DB_CLIENT=""
+_require_db() {
+  DB_CLIENT=$(_db_client)
+  if [ -z "${DB_CLIENT}" ]; then
+    _error "Kontener bazy \033[1m${DB_CONTAINER}\033[0m nie działa. Uruchom hub: \033[1m./docker start\033[0m"
+    return 1
+  fi
+  local wait_code=0
+  _wait_for_mariadb "${DB_CLIENT}" || wait_code=$?
+  if [ "${wait_code}" -ne 0 ]; then
+    _report_db_wait "${wait_code}"
+    return 1
+  fi
+}
+
+# SQL from stdin, executed as root. The password reaches the container through _root_exec's
+# environment (never a command line) and the SQL via stdin — not via `sh -c`. This way no
+# special character in the password is interpreted by the shell in the container.
+_db_root() {
+  _root_exec -i "${DB_CLIENT}" -uroot --batch "$@"
+}
+
+# The project name is both the database name and the account name, and in SQL it ends up in
+# identifiers and in the GRANT pattern. A narrow alphabet instead of escaping: it rules out
+# mistakes like a database with a hyphen, to which Doctrine won't append the _test suffix.
+# $2 = "new" — a name about to be created (db-create): ASCII only. db-dump, db-import and db-drop
+# work on a database that exists, and its name is checked as before.
+_require_db_name() {
+  local name="$1" check=_matches_as_before
+  [ "${2:-}" != "new" ] || check=_matches
+  if ! "${check}" "${name}" "${DB_NAME_RE}"; then
+    _error "Nieprawidłowa nazwa bazy \033[1m${name}\033[0m — dozwolone małe litery, cyfry i podkreślenie (do 48 znaków, pierwsza litera)."
+    return 1
+  fi
+  case "${name}" in
+    mysql|sys|information_schema|performance_schema)
+      _error "\033[1m${name}\033[0m to baza systemowa MariaDB."
+      return 1 ;;
+  esac
+}
+
+# root@'%' is the database administrator: db-create root NEW_PASSWORD would change its password,
+# db-drop root would remove it.
+_require_not_root() {
+  if [ "$1" = "root" ]; then
+    _error "\033[1mroot\033[0m to konto administratora bazy, nie projektu."
+    return 1
+  fi
+}
+
+# A name for a new project account (db-create) — not checked by db-dump/db-import, which work on
+# any existing database.
+_require_project_name() {
+  _require_db_name "$1" new || return 1
+  _require_not_root "$1" || return 1
+  case "$1" in
+    performance|information)
+      # The account also reaches <name>_* — here performance_schema or information_schema.
+      _error "Konto \033[1m$1\033[0m sięgałoby też do bazy systemowej \033[1m$1_schema\033[0m."
+      return 1 ;;
+  esac
+}
+
+_db_exists() {
+  local found
+  found=$(_db_root --skip-column-names <<SQL
+SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$1';
+SQL
+)
+  [ "${found}" = "1" ]
+}
+
+db_create_action() {
+  local name="${1:-}" pass="${2:-}" user_exists grant_pattern quoted user_sql="" password_note
+
+  if [ -z "${name}" ]; then
+    _error "Podaj nazwę projektu, np. \033[1m./docker db-create mojaapka\033[0m"
+    return 1
+  fi
+  _require_project_name "${name}"
+  _require_db
+
+  user_exists=$(_db_root --skip-column-names <<SQL
+SELECT COUNT(*) FROM mysql.user WHERE user = '${name}' AND host = '%';
+SQL
+)
+
+  # We don't change an existing account's password without an explicit request: running
+  # db-create again on a working project would cut it off from its database.
+  if [ "${user_exists}" = "0" ] && [ -z "${pass}" ]; then
+    # Checked here, not with the other requirements: nothing else in this command needs it.
+    _require_openssl || return 1
+    pass=$(_generate_password)
+  fi
+
+  # In a database-level GRANT the underscore is a wildcard, so in the name it
+  # has to be escaped — otherwise my_app would also match myXapp.
+  grant_pattern=${name//_/\\_}
+  if [ -n "${pass}" ]; then
+    # ALTER USER next to CREATE IF NOT EXISTS sets the password also when the account
+    # already exists — otherwise an explicitly given new password would never reach the database.
+    quoted=$(_sql_quote "${pass}")
+    user_sql="CREATE USER IF NOT EXISTS '${name}'@'%' IDENTIFIED BY '${quoted}';
+ALTER USER '${name}'@'%' IDENTIFIED BY '${quoted}';"
+  fi
+
+  # SET sql_mode: _sql_quote escapes the quote with a backslash, which is correct only
+  # when the server isn't running in NO_BACKSLASH_ESCAPES mode. We drop that mode for
+  # the session so the escaping is correct regardless of the server configuration.
+  # The second GRANT covers <name>_* databases: Doctrine works on <name>_test in the test
+  # environment, and the project should be able to create it with its own account.
+  # The collation is explicit: MariaDB 11.8 (the hub image) defaults to utf8mb4_uca1400_ai_ci,
+  # while production databases are usually created as utf8mb4_unicode_ci, and a table created
+  # without a character set or collation of its own inherits the database default. ALTER (a
+  # no-op right after CREATE) brings a database made by an older version to the same default;
+  # it does not convert existing tables.
+  _db_root <<SQL
+SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '');
+CREATE DATABASE IF NOT EXISTS \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+ALTER DATABASE \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+${user_sql}
+GRANT ALL PRIVILEGES ON \`${grant_pattern}\`.* TO '${name}'@'%';
+GRANT ALL PRIVILEGES ON \`${grant_pattern}\\_%\`.* TO '${name}'@'%';
+SQL
+
+  # In a URL the password must be encoded: a raw @, :, / or # would change
+  # the meaning of the address and the app would connect to the wrong place.
+  local url_pass
+  if [ -n "${pass}" ]; then
+    password_note="${pass}"
+    url_pass=$(_urlencode "${pass}")
+  else
+    password_note="<bez zmian>"
+    pass="HASLO"
+    url_pass="HASLO"
+  fi
+
+  echo -e "\033[92m✔\033[0m Baza \033[1m${name}\033[0m gotowa — użytkownik \033[1m${name}\033[0m, hasło \033[1m${password_note}\033[0m"
+  echo ""
+  echo -e "\033[1mAplikacja na hoście\033[0m (proces w WSL):"
+  echo "  DATABASE_URL=\"mysql://${name}:${url_pass}@127.0.0.1:${FORWARD_DB_PORT}/${name}?serverVersion=mariadb-${VERSION_MARIADB}&charset=utf8mb4\""
+  echo -e "\033[1mKontener w sieci ${HUB_NETWORK}\033[0m:"
+  echo "  host: mariadb:3306   baza: ${name}   użytkownik: ${name}   hasło: ${pass}"
+  if [ "${password_note}" = "<bez zmian>" ]; then
+    echo ""
+    echo -e "Konto już istniało, więc hasło zostało bez zmian. Nowe ustawisz przez \033[1m./docker db-create ${name} NOWE_HASLO\033[0m"
+  fi
+}
+
+db_drop_action() {
+  local name="${1:-}"
+
+  if [ -z "${name}" ]; then
+    _error "Podaj nazwę bazy, np. \033[1m./docker db-drop mojaapka\033[0m"
+    return 1
+  fi
+  _require_db_name "${name}"
+  # Only root is protected here: dropping an account named performance or information (which
+  # db-create refuses) is exactly how to get rid of one made by an older version.
+  _require_not_root "${name}"
+  _require_db
+
+  echo "Opcja db-drop usunie bazę ${name} wraz z kontem ${name}. Wszystkie dane zostaną usunięte."
+  _confirm "Czy chcesz to zrobić ?" || exit 1
+
+  _db_root <<SQL
+DROP DATABASE IF EXISTS \`${name}\`;
+DROP USER IF EXISTS '${name}'@'%';
+SQL
+  echo -e "\033[92m✔\033[0m Usunięto bazę i konto \033[1m${name}\033[0m"
+}
+
+# A project's account may create any database whose name starts with the project's name and an
+# underscore, and a quoted name can hold any character: an escape sequence in it would reach
+# the terminal of whoever lists the databases, and a newline would draw a row that is not
+# there. Control characters are shown as question marks.
+db_list_action() {
+  _require_db
+  _db_root --table <<SQL
+SELECT REGEXP_REPLACE(s.schema_name, '[[:cntrl:]]', '?') AS baza,
+       COUNT(t.table_name) AS tabele,
+       COALESCE(ROUND(SUM(t.data_length + t.index_length) / 1024 / 1024, 1), 0) AS rozmiar_mb
+FROM information_schema.schemata s
+LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name
+WHERE s.schema_name NOT IN ('mysql', 'sys', 'information_schema', 'performance_schema')
+GROUP BY s.schema_name
+ORDER BY s.schema_name;
+SQL
+}
+
+# Ends a process together with everything it started, children first: the dump runs in a
+# subshell whose children are the docker client and gzip, and none of them should be left
+# writing into a file that is about to be removed. Without pgrep only the process itself ends.
+_kill_tree() {
+  local child
+  if command -v pgrep >/dev/null 2>&1; then
+    for child in $(pgrep -P "$1" 2>/dev/null); do
+      _kill_tree "${child}"
+    done
+  fi
+  kill -TERM "$1" 2>/dev/null || true
+}
+
+# The signal handler of db_dump_action. $1 — the signal, $2 — the exit code that stands for it,
+# $3 — PID of the running dump (empty when none is running), $4 — the temporary file (empty
+# before it is created).
+# After the cleanup the script ends by the signal itself, not by a plain exit: a shell that
+# runs db-dump in a loop stops on Ctrl+C only when it sees that its child died of the signal.
+_abort_dump() {
+  [ -z "$3" ] || _kill_tree "$3"
+  rm -f -- "$4"
+  trap - "$1"
+  kill -s "$1" "$$"
+  exit "$2"
+}
+
+db_dump_action() {
+  local name="${1:-}" out="${2:-}" dump_client
+
+  if [ -z "${name}" ]; then
+    _error "Podaj nazwę bazy, np. \033[1m./docker db-dump mojaapka\033[0m"
+    return 1
+  fi
+  _require_db_name "${name}"
+  _require_db
+  dump_client=$(_db_dump_client)
+  if [ -z "${dump_client}" ]; then
+    _error "Nie znaleziono mariadb-dump w kontenerze ${DB_CONTAINER}."
+    return 1
+  fi
+  # Without this, a typo in the name makes mariadb-dump leave a file with just the header.
+  if ! _db_exists "${name}"; then
+    _error "Baza \033[1m${name}\033[0m nie istnieje. Lista baz: \033[1m./docker db-list\033[0m"
+    return 1
+  fi
+
+  out=$(_caller_path "${out:-${name}_$(date +"%Y%m%d%H%M%S").sql}")
+  # Checked before the dump: the final mv would otherwise put the file inside the directory
+  # under its temporary name.
+  if [ -d "${out}" ]; then
+    _error_en "\033[1m${out}\033[0m is a directory. Give the name of a file, e.g. \033[1m./docker db-dump ${name} ${name}.sql\033[0m"
+    return 1
+  fi
+  # Anything else that is not a regular file (a device such as /dev/null, a named pipe) cannot
+  # be replaced by a finished dump either — the final mv would put a file in its place.
+  if [ -e "${out}" ] && [ ! -f "${out}" ]; then
+    _error_en "\033[1m${out}\033[0m exists and is not a regular file. Give the name of a file, e.g. \033[1m./docker db-dump ${name} ${name}.sql\033[0m"
+    return 1
+  fi
+  echo "Zrzucam bazę danych '${name}' do pliku '${out}'..."
+
+  # The dump is written to a temporary file next to the target and replaces the target only
+  # when it is complete: a dump that fails halfway must not destroy an earlier good file of
+  # the same name. The same directory, so the final mv is a rename on one filesystem.
+  local dest="${out}" tmp="" dump_pid="" mode failed=0 empty=0 stale stale_count=0 lock_fd
+  # A symlink is followed, as the plain redirection used to do: the file it points to is
+  # replaced, not the link.
+  if [ -L "${out}" ]; then
+    dest=$(readlink -f -- "${out}") || dest=""
+    if [ -z "${dest}" ]; then
+      _error_en "\033[1m${out}\033[0m is a symbolic link whose target cannot be resolved."
+      return 1
+    fi
+  fi
+  # An interrupted dump (Ctrl+C, kill, a closed terminal) stops and does not leave the partial
+  # file behind.
+  trap '_abort_dump INT 130 "${dump_pid}" "${tmp}"' INT
+  trap '_abort_dump TERM 143 "${dump_pid}" "${tmp}"' TERM
+  trap '_abort_dump HUP 129 "${dump_pid}" "${tmp}"' HUP
+  # mktemp creates the file exclusively, private (600) and under a name that cannot be
+  # predicted: a file or a symlink waiting under a guessable name would be written through.
+  # The name ends with the target's own name, so an ignore rule that covers the target
+  # (*.sql, *.sql.gz) covers the partial dump as well, and the leading dot keeps it out of ls.
+  # The target's name goes in as a suffix, where an X in it is not taken for the random part.
+  # With a target name close to the 255-byte limit the full name does not fit; a short one is
+  # used then, rather than refusing a dump the plain redirection would have written. It carries
+  # a checksum of the target's name instead of the name, so it still belongs to this target.
+  local dest_dir dest_name short_tag dir_fd=""
+  dest_dir=$(dirname -- "${dest}")
+  dest_name=$(basename -- "${dest}")
+  short_tag=$(printf '%s' "${dest_name}" | cksum)
+  short_tag=$(printf '%010d' "${short_tag%% *}")
+  # Removing leftovers, creating the temporary file and locking it are one step that only one
+  # run at a time takes in a directory (a lock on the directory itself, so no extra file).
+  # Otherwise a second dump to the same target could find the file of the first one between
+  # its creation and its lock, and remove it as a leftover. Where the directory cannot be
+  # locked (a filesystem without locks), the run goes on as before.
+  if { exec {dir_fd}<"${dest_dir}"; } 2>/dev/null; then
+    flock -w 10 "${dir_fd}" 2>/dev/null || true
+  else
+    dir_fd=""
+  fi
+  # A run that was killed outright (kill -9, WSL shut down, power loss) could not remove its
+  # temporary file, and every new run picks a new name. Leftovers of this very target are
+  # removed here, much as the next run used to overwrite the partial file when the dump was
+  # written in place. The quoted parts of the patterns are literal, so only names this function
+  # creates match — and only those nobody holds the lock on (taken below): the file of another
+  # dump to the same target that is still running is left alone. The file is removed with its
+  # lock held.
+  for stale in "${dest_dir}"/.part.??????."${dest_name}" "${dest_dir}"/.part."${short_tag}".??????; do
+    if [ -f "${stale}" ] && [ ! -L "${stale}" ] \
+       && flock -n "${stale}" rm -f -- "${stale}" 2>/dev/null; then
+      stale_count=$((stale_count + 1))
+    fi
+  done
+  if [ "${stale_count}" != "0" ]; then
+    echo "Removed ${stale_count} partial file(s) left next to the target by an interrupted dump."
+  fi
+  if ! tmp=$(mktemp --suffix=".${dest_name}" -- "${dest_dir}/.part.XXXXXX" 2>/dev/null) \
+     && ! tmp=$(mktemp -- "${dest_dir}/.part.${short_tag}.XXXXXX"); then
+    trap - INT TERM HUP
+    [ -z "${dir_fd}" ] || exec {dir_fd}<&-
+    _error_en "Cannot create a temporary file next to \033[1m${dest}\033[0m. The dump is written there first, so the directory has to be writable."
+    return 1
+  fi
+  # The lock marks the file as belonging to a live run (see the leftovers above). The dump
+  # started below inherits it, and the kernel drops it when the last of these processes is
+  # gone, however they ended. The directory is released only now, with the file locked, and
+  # before the dump starts, so the dump does not hold the directory.
+  exec {lock_fd}>>"${tmp}"
+  flock -n "${lock_fd}" || true
+  [ -z "${dir_fd}" ] || exec {dir_fd}<&-
+
+  # The redirection is done by the HOST shell, not the container's — so there's no temporary
+  # file in the container and no docker cp, and the database name is passed as argv.
+  # A .gz extension enables compression; pipefail guards the exit code of the dump itself.
+  # The dump runs in the background and is waited for: a signal sent to this script alone
+  # (kill, a timeout) interrupts `wait` at once and the handler ends the dump. A foreground
+  # command would first run to its end, and the finished dump would then be thrown away.
+  case "${out}" in
+    *.gz) { _root_exec \
+              "${dump_client}" -uroot -R --opt "${name}" | gzip > "${tmp}"; } </dev/null & ;;
+    *)    _root_exec \
+            "${dump_client}" -uroot -R --opt "${name}" > "${tmp}" </dev/null & ;;
+  esac
+  dump_pid=$!
+  wait "${dump_pid}" || failed=1
+  dump_pid=""
+  if [ "${failed}" = "1" ]; then
+    rm -f -- "${tmp}"
+    trap - INT TERM HUP
+    _error "Zrzut bazy danych nie powiódł się."
+    return 1
+  fi
+
+  # No output means the dump printed nothing, despite a zero exit code. A compressed nothing is
+  # still a 20-byte file, so for .gz the first decompressed byte is what counts.
+  case "${out}" in
+    *.gz) [ -n "$(gzip -dc -- "${tmp}" 2>/dev/null | head -c 1)" ] || empty=1 ;;
+    *)    [ -s "${tmp}" ] || empty=1 ;;
+  esac
+  if [ "${empty}" = "1" ]; then
+    rm -f -- "${tmp}"
+    trap - INT TERM HUP
+    _error "Zrzut bazy danych jest pusty — nic nie zapisano."
+    return 1
+  fi
+  # Private while it was written, the file now gets the mode of the one it replaces (a dump
+  # kept at 600 stays at 600), or the mode a plain redirection would have given a new file.
+  # Owner and group of the replaced file are kept where the system allows it (root, or a group
+  # the user belongs to); a refusal there is not an error.
+  if [ -f "${dest}" ]; then
+    chown -- "$(stat -c %u:%g -- "${dest}")" "${tmp}" 2>/dev/null || true
+    mode=$(stat -c %a -- "${dest}") || mode=""
+  else
+    mode=$(printf '%o' "$((0666 & ~$(umask)))")
+  fi
+  # -T: the target is never treated as a directory to move into. One that appeared under this
+  # name while the dump was running makes mv fail here instead of hiding the file inside it.
+  if ! chmod -- "${mode}" "${tmp}" || ! mv -fT -- "${tmp}" "${dest}"; then
+    rm -f -- "${tmp}"
+    trap - INT TERM HUP
+    _error "Zrzut bazy danych nie powiódł się."
+    return 1
+  fi
+  trap - INT TERM HUP
+  echo "Zapisano: ${out}"
+}
+
+db_import_action() {
+  local name="${1:-}" file="${2:-}"
+
+  if [ -z "${name}" ] || [ -z "${file}" ]; then
+    _error "Podaj nazwę bazy i plik, np. \033[1m./docker db-import mojaapka zrzut.sql\033[0m"
+    return 1
+  fi
+  _require_db_name "${name}"
+  file=$(_caller_path "${file}")
+  if [ ! -f "${file}" ]; then
+    _error "Plik '${file}' nie istnieje."
+    return 1
+  fi
+  _require_db
+  if ! _db_exists "${name}"; then
+    _error "Baza \033[1m${name}\033[0m nie istnieje. Załóż ją: \033[1m./docker db-create ${name}\033[0m"
+    return 1
+  fi
+
+  echo "Wgrywam plik '${file}' do bazy danych '${name}'..."
+
+  # The SQL file flows from the host's stdin — we don't copy it into the container, so there's
+  # no temporary file to clean up and no problem with spaces in the name.
+  case "${file}" in
+    *.gz) gunzip -c "${file}" | _db_root --database="${name}" || return 1 ;;
+    *)    _db_root --database="${name}" < "${file}" || return 1 ;;
+  esac
+  echo -e "\033[92m✔\033[0m Import zakończony"
+}
+
+# ---------------------------------------
+# ROUTES TO APPLICATIONS ON THE HOST
+
+_route_file() {
+  printf '%s/route-%s.yml' "${ROUTES_DIR}" "$1"
+}
+
+# $2 = "new" — a route about to be added: ASCII only. route-remove works on a route that
+# exists, and its name is checked as before.
+_require_route_host() {
+  local host="$1" check=_matches_as_before
+  [ "${2:-}" != "new" ] || check=_matches
+  if ! "${check}" "${host}" "^${HOST_RE}"; then
+    _error_en "Invalid domain \033[1m${host}\033[0m. Use lowercase letters, digits and hyphens, with .localhost at the end, e.g. admin.sf.localhost"
+    return 1
+  fi
+}
+
+route_add_action() {
+  local host="${1:-}" port="${2:-}" id dir_line
+
+  if [ -z "${host}" ] || [ -z "${port}" ]; then
+    _error "Podaj domenę i port, np. \033[1m./docker route-add admin.sf.localhost 8001\033[0m"
+    return 1
+  fi
+  _require_route_host "${host}" new
+  # These names are taken by hub services. A second Host() rule with the same priority
+  # would make Traefik send requests sometimes here, sometimes there.
+  case "${host}" in
+    traefik.localhost|pma.localhost|mail.localhost)
+      _error "Domena \033[1m${host}\033[0m jest zajęta przez usługę huba."
+      return 1 ;;
+  esac
+  if ! _matches "${port}" '^[0-9]{1,5}$' || [ "${port}" -lt 1 ] || [ "${port}" -gt 65535 ]; then
+    _error "Nieprawidłowy port \033[1m${port}\033[0m"
+    return 1
+  fi
+
+  # A domain outside *.sf/*.wp.localhost gets its own certificate below, and signing it takes
+  # openssl. Checked before the route is written: without openssl the script used to save the
+  # route and then stop without a word.
+  if ! _cert_covers "${host}"; then
+    _require_openssl || return 1
+  fi
+
+  # Dots can't appear in a router name — Traefik uses them to separate the configuration path.
+  id="host-${host//./-}"
+  # The directory the route was added from. If it holds a Symfony project, autostart.sh starts
+  # its server on this port after a reboot (unless .env says AUTOSTART_SYMFONY=off).
+  # A path containing a newline would break the file, so in that case we don't save it.
+  dir_line=""
+  # autostart.sh also reads the "# Katalog:" marker written by releases before 2.4.0.
+  [[ "${CALLER_PWD}" == *$'\n'* ]] || dir_line="# Directory: ${CALLER_PWD}"
+  # Traefik watches the directory and loads the file without a restart. We write via a temp
+  # file and mv so that it never sees a half-written file.
+  rm -f "$(_route_file "${host}").tmp"
+  cat > "$(_route_file "${host}").tmp" <<YAML
+# Generated by ./docker route-add — do not edit by hand.
+${dir_line}
+http:
+  routers:
+    ${id}:
+      rule: "Host(\`${host}\`)"
+      service: ${id}
+  services:
+    ${id}:
+      loadBalancer:
+        servers:
+          - url: "http://host.docker.internal:${port}"
+YAML
+  mv -f "$(_route_file "${host}").tmp" "$(_route_file "${host}")"
+
+  echo -e "\033[92m✔\033[0m \033[96m$(_https_url "${host}")\033[0m → proces na hoście, port \033[1m${port}\033[0m"
+  # A domain outside *.sf/*.wp.localhost gets its own certificate right away.
+  if ! _cert_covers "${host}"; then
+    _ensure_certs
+    [ "${CA_CREATED}" = "0" ] || _print_new_ca_notice
+    if _issue_domain_cert "${host}"; then
+      echo -e "\033[92m✔\033[0m Wystawiono certyfikat dla \033[1m${host}\033[0m"
+    else
+      _error "Nie udało się wystawić certyfikatu dla \033[1m${host}\033[0m — trasa działa po HTTP, HTTPS pokaże ostrzeżenie. Spróbuj: \033[1m./docker cert-add ${host}\033[0m"
+      return 1
+    fi
+  fi
+  return "${RELOAD_FAILED}"
+}
+
+route_remove_action() {
+  local host="${1:-}"
+
+  if [ -z "${host}" ]; then
+    _error "Podaj domenę, np. \033[1m./docker route-remove admin.sf.localhost\033[0m"
+    return 1
+  fi
+  _require_route_host "${host}"
+  if [ ! -f "$(_route_file "${host}")" ]; then
+    _error "Nie ma trasy dla \033[1m${host}\033[0m. Lista tras: \033[1m./docker status\033[0m"
+    return 1
+  fi
+  rm -f "$(_route_file "${host}")"
+  echo -e "\033[92m✔\033[0m Usunięto trasę \033[1m${host}\033[0m"
+}
+
+_list_routes() {
+  local file host port found=0
+  for file in "${ROUTES_DIR}"/route-*.yml; do
+    [ -f "${file}" ] || continue
+    host=$(basename "${file}" .yml)
+    host=${host#route-}
+    port=$(grep -oP 'host\.docker\.internal:\K[0-9]+' "${file}" || true)
+    echo -e "  \033[96m$(_https_url "${host}")\033[0m → port ${port}"
+    found=1
+  done
+  [ "${found}" = "1" ] || echo "  (brak)"
+}
+
+# ---------------------------------------
+# HUB
+
+# IDs of the hub's own containers, i.e. of the services from docker-compose.yml — the ones
+# docker compose down will shut down. Orphans excluded: down doesn't touch them, so
+# they count as project containers.
+#
+# We list the services by name instead of asking for --orphans=false: older Compose v2
+# releases don't have that flag, and the service list filters out orphans just the same.
+_hub_container_ids() {
+  local services
+  services=$(_compose config --services) || return 1
+  [ -n "${services}" ] || return 1
+  mapfile -t services <<< "${services}"
+  _compose ps -aq "${services[@]}"
+}
+
+# Running project containers: everything on the hub network that isn't a container of
+# its services. We recognize the hub by the IDs we ask Compose for. Neither the name
+# nor the com.docker.compose.project label settles it — any container can give itself
+# either, and one wrongly skipped here would be left running, without a word, when
+# the hub goes down.
+# $1 — docker ps template describing a container's row (by default just the name).
+#
+# Both commands have their exit code checked explicitly: a failed query for the hub's
+# containers must not look like "the hub has no containers", and a failed docker ps like
+# "there are no projects".
+_running_project_containers() {
+  local format='{{.Names}}' hub_ids listing id row
+  [ -n "${1:-}" ] && format="$1"
+  hub_ids=$(_hub_container_ids) || return 1
+  listing=$(docker ps --no-trunc --filter "network=${HUB_NETWORK}" \
+    --format "{{.ID}}\t${format}") || return 1
+  [ -n "${listing}" ] || return 0
+  while IFS=$'\t' read -r id row; do
+    case $'\n'"${hub_ids}"$'\n' in
+      *$'\n'"${id}"$'\n'*) continue ;;
+    esac
+    printf '%s\n' "${row}"
+  done <<< "${listing}"
+}
+
+# Stops the project containers and remembers which ones, so that start resumes exactly
+# those. Without the hub they have no database or address anyway, and if left alone they would
+# come up by themselves on the next Docker start — before the hub, with a connection error.
+# Prints one line per stopped container:
+# "name<TAB>restart policy<TAB>true|false" — the last field says whether the container
+# was started with --rm.
+#
+# Every step has its exit code checked explicitly. The function is called via $(...),
+# and bash disables errexit there — without these checks a failed docker ps gave an empty
+# list and a failed docker stop exit code 0, and stop_action shut the hub down under running
+# projects.
+_stop_project_containers() {
+  local listing existing="" details id name policy auto_remove ids=() rows=() resumable=()
+
+  # Command substitution, not <(...): the producer's status in a process substitution
+  # is lost, so a listing error would look like "nothing to stop".
+  listing=$(_running_project_containers '{{.ID}}\t{{.Names}}') || return 1
+  # We always read the existing list before doing anything, and with a check.
+  # If it couldn't be read and the write went ahead anyway, the new list would replace
+  # the old one and the projects waiting to be resumed after the previous stop would be lost.
+  # We also refuse when nothing is running and there's nothing to append: a list
+  # that can't be read is a problem to fix now, not at start.
+  if [ -f "${STOPPED_PROJECTS_FILE}" ]; then
+    existing=$(cat "${STOPPED_PROJECTS_FILE}") || return 1
+  fi
+  [ -n "${listing}" ] || return 0
+  while IFS=$'\t' read -r id name; do
+    ids+=("${id}")
+  done <<< "${listing}"
+
+  # Docker removes a container started with --rm when it's stopped. We stop it like
+  # the rest (without the hub it has no database anyway), but it doesn't go on the list: start
+  # would have nothing to resume, and stop would promise to resume something that just vanished.
+  # We ask before stopping — afterwards such a container no longer exists.
+  details=$(docker inspect -f \
+    $'{{.Id}}\t{{.Name}}\t{{.HostConfig.AutoRemove}}\t{{.HostConfig.RestartPolicy.Name}}' \
+    "${ids[@]}") || return 1
+  # Policy last: it can be empty, and read merges adjacent tabs, so an empty
+  # field in the middle would shift the next one.
+  while IFS=$'\t' read -r id name auto_remove policy; do
+    name="${name#/}"
+    rows+=("${name}"$'\t'"${policy}"$'\t'"${auto_remove}")
+    [ "${auto_remove}" = "true" ] || resumable+=("${id}"$'\t'"${name}")
+  done <<< "${details}"
+
+  # List first, stop afterwards: if docker stop broke off halfway, the
+  # containers stopped up to that point are already saved and start will resume them.
+  # We append to the existing list: a second ./docker stop in a row must not
+  # lose what the first one stopped.
+  #
+  # A row is "id<TAB>name". The name alone isn't enough: a container that was
+  # removed and recreated carries the same name, but is already a different container.
+  if [ ${#resumable[@]} -gt 0 ]; then
+    printf '%s\n' "${existing}" "${resumable[@]}" | sed '/^$/d' | sort -u \
+      > "${STOPPED_PROJECTS_FILE}.tmp" || return 1
+    mv -f "${STOPPED_PROJECTS_FILE}.tmp" "${STOPPED_PROJECTS_FILE}" || return 1
+  fi
+
+  # We stop by ID, i.e. exactly what we saved. The name may have moved to a
+  # new container in the meantime (project recreated between the listing and
+  # this point) — we would then stop a container that isn't on the list, and
+  # start wouldn't resume it. Names are now used only for the message.
+  docker stop "${ids[@]}" >/dev/null || return 1
+  printf '%s\n' "${rows[@]}"
+}
+
+# Resumes what ./docker stop stopped. Projects stopped manually aren't on
+# the list, so they stay stopped. Prints one line per container:
+# "started<TAB>name" or "failed<TAB>name".
+#
+# Returns an error when the list can't be read or written. The read is checked
+# before we do anything: a failed one would look like an empty list, and that ends with
+# deleting the file — along with the projects that were waiting to be resumed.
+_start_stopped_projects() {
+  local entries id name inspect_err remaining=()
+  [ -f "${STOPPED_PROJECTS_FILE}" ] || return 0
+  entries=$(cat "${STOPPED_PROJECTS_FILE}") || return 1
+  while IFS=$'\t' read -r id name; do
+    if [ -z "${id}" ] || [ -z "${name}" ]; then
+      continue
+    fi
+    # We ask by ID, not by name: a container recreated under the same name
+    # has a different ID, so for the saved one we get "No such container" —
+    # same as for a removed one. Both cases drop off the list: what stop
+    # stopped is gone, and nobody told us to start the new one.
+    if ! inspect_err=$(docker container inspect -f '{{.Id}}' "${id}" 2>&1 >/dev/null); then
+      # This exact message: plain "no such" also matches "no such host"
+      # and "no such file or directory", i.e. a failed connection to the daemon.
+      if grep -qi 'no such container' <<< "${inspect_err}"; then
+        continue
+      fi
+      # Any other error (e.g. the daemon isn't responding) says nothing about the container.
+      # Striking the entry would leave the project stopped without a trace, so it stays.
+      remaining+=("${id}"$'\t'"${name}")
+      printf 'failed\t%s\n' "${name}"
+      continue
+    fi
+    if docker start "${id}" &>/dev/null; then
+      printf 'started\t%s\n' "${name}"
+    else
+      # It exists, but didn't come up. It stays on the list so the next ./docker start
+      # tries again — struck off here, it would vanish without a trace.
+      remaining+=("${id}"$'\t'"${name}")
+      printf 'failed\t%s\n' "${name}"
+    fi
+  done <<< "${entries}"
+
+  if [ ${#remaining[@]} -gt 0 ]; then
+    printf '%s\n' "${remaining[@]}" > "${STOPPED_PROJECTS_FILE}.tmp" || return 1
+    mv -f "${STOPPED_PROJECTS_FILE}.tmp" "${STOPPED_PROJECTS_FILE}" || return 1
+  else
+    rm -f "${STOPPED_PROJECTS_FILE}" || return 1
+  fi
+}
+
+thend() {
+      clear 2>/dev/null || true;
+      echo -e "\033[30m\033[102m GOTOWE \033[0m\033[92m DockerMaster v${VERSION} ✨ \033[0m"
+      echo ""
+      echo -e "\033[1m\033[92m➜ \033[0m\033[1mMailpit       \033[96m$(_https_url mail.localhost)\033[0m"
+      echo -e "\033[1m\033[92m➜ \033[0m\033[1mphpMyAdmin    \033[96m$(_https_url pma.localhost)\033[0m"
+      echo -e "\033[1m\033[92m➜ \033[0m\033[1mTraefik       \033[96m$(_https_url traefik.localhost)\033[0m"
+      echo ""
+      echo -e "/ 🚀MariaDB 127.0.0.1:${FORWARD_DB_PORT} / 🚀SMTP 127.0.0.1:${FORWARD_MAILPIT_PORT} / 🚀sieć ${HUB_NETWORK} /"
+}
+
+# No clear here: a mistyped command once wiped what the user had on the screen.
+help() {
+  echo -e "\033[30m\033[102m POMOC \033[0m\tSposób użycia: \033[39m ./docker \033[92mOPCJA \033[0m\033[32mPARAMETRY \033[0m"
+  echo -e "\033[39mLista dostępnych opcji: \033[0m"
+  echo -e "\033[92mhelp\033[0m\033[39m \t\t\t\t | Wyświetlenie tej listy \033[0m"
+  echo -e "\033[92mstart\033[0m\033[39m \t\t\t\t | Uruchomienie huba: Traefik, MariaDB, Mailpit, phpMyAdmin — oraz projektów zatrzymanych przez stop \033[0m"
+  echo -e "\033[92mstop\033[0m\033[39m \t\t\t\t | Zatrzymanie huba i kontenerów projektów \033[41m\033[101m bez ingerencji \033[0m w bazy danych \033[0m"
+  echo -e "\033[92mstatus\033[0m\033[39m \t\t\t\t | Stan huba, podłączone kontenery projektów i trasy do aplikacji na hoście \033[0m"
+  echo -e "\033[92mdb-create \033[32mNAZWA [HASŁO]\033[0m\033[39m \t | Założenie bazy i konta projektu (ta sama nazwa); wypisuje gotowe dane połączenia \033[0m"
+  echo -e "\033[92mdb-list\033[0m\033[39m \t\t\t | Lista baz z liczbą tabel i rozmiarem \033[0m"
+  echo -e "\033[92mdb-dump \033[32mNAZWA [PLIK]\033[0m\033[39m \t\t | Zgranie bazy do pliku (domyślnie \033[1mNAZWA_[timestamp].sql\033[0m; rozszerzenie .gz włącza kompresję) \033[0m"
+  echo -e "\033[92mdb-import \033[32mNAZWA PLIK\033[0m\033[39m \t\t | Wgranie pliku .sql lub .sql.gz do istniejącej bazy \033[0m"
+  echo -e "\033[92mdb-drop \033[32mNAZWA\033[0m\033[39m \t\t\t | \033[41m\033[101m Usunięcie bazy danych \033[0m wraz z kontem projektu \033[0m"
+  echo -e "\033[92mroute-add \033[32mDOMENA PORT\033[0m\033[39m \t\t | Skierowanie domeny na aplikację działającą na hoście, np. \033[1m./docker route-add admin.sf.localhost 8001 \033[0m"
+  echo -e "\033[92mroute-remove \033[32mDOMENA\033[0m\033[39m \t\t | Usunięcie trasy dodanej przez route-add \033[0m"
+  echo -e "\033[92mcert-add \033[32mDOMENA\033[0m\033[39m \t\t | Certyfikat dla dowolnej domeny w .localhost, np. \033[1m./docker cert-add mojaapka.localhost \033[0m"
+  echo -e "\033[92mcert-remove \033[32mDOMENA\033[0m\033[39m \t\t | Usunięcie certyfikatu dodanego przez cert-add \033[0m"
+  echo -e "\033[92mcert\033[0m\033[39m \t\t\t\t | Wystawienie certyfikatów na nowo (np. po wygaśnięciu) i przeładowanie Traefika \033[0m"
+}
+
+# Removes containers of 1.x services the hub no longer defines — after an upgrade
+# they would hold ports 80/443. Deliberately not via compose up --remove-orphans: Compose
+# considers every container with the dockermaster project labels an orphan, including
+# a project container stopped by ./docker stop, and deleted it before start had a
+# chance to resume it.
+#
+# A container on the hub network is by definition a project container (1.x didn't know
+# that network), so we leave it alone, whatever its labels say. Outside that network we
+# remove only containers created by Compose from this directory — the project and
+# service name alone also match someone else's "dockermaster" project with a web service.
+_remove_legacy_containers() {
+  local service ids devnet_ids id legacy=()
+  devnet_ids=$(docker ps -aq --no-trunc --filter "network=${HUB_NETWORK}") || return 1
+  for service in "${LEGACY_SERVICES[@]}"; do
+    ids=$(docker ps -aq --no-trunc \
+      --filter "label=com.docker.compose.project=${HUB_PROJECT}" \
+      --filter "label=com.docker.compose.service=${service}" \
+      --filter "label=com.docker.compose.project.working_dir=${PWD}") || return 1
+    while read -r id; do
+      [ -n "${id}" ] || continue
+      case $'\n'"${devnet_ids}"$'\n' in
+        *$'\n'"${id}"$'\n'*) continue ;;
+      esac
+      legacy+=("${id}")
+    done <<< "${ids}"
+  done
+  [ ${#legacy[@]} -gt 0 ] || return 0
+  docker rm -f "${legacy[@]}" >/dev/null
+}
+
+_docker_compose_up() {
+  local tmp exit_code=0 output
+  if ! _remove_legacy_containers; then
+    _error "Nie udało się usunąć kontenerów po hubie 1.x (${LEGACY_SERVICES[*]}). Sprawdź docker ps -a i spróbuj ponownie."
+    exit 1
+  fi
+  tmp=$(mktemp)
+  # COMPOSE_IGNORE_ORPHANS: without it, Compose warns about project containers
+  # with dockermaster labels and suggests --remove-orphans, i.e. deleting them.
+  COMPOSE_IGNORE_ORPHANS=true _compose up -d >"$tmp" 2>&1 &
+  local bg_pid=$!
+  _spin "$bg_pid" "Uruchamiam kontenery Docker..."
+  wait "$bg_pid" || exit_code=$?
+  output=$(cat "$tmp")
+  rm -f "$tmp"
+  [ -n "$output" ] && echo "${output}"
+
+  if [ ${exit_code} -ne 0 ]; then
+    if echo "${output}" | grep -q "ports are not available\|/forwards/expose returned unexpected status"; then
+      local port
+      port=$(echo "${output}" | grep -oP 'TCP 127\.0\.0\.1:\K[0-9]+' | head -1 || true)
+      echo ""
+      echo -e "\033[41m\033[97m BŁĄD PORTU \033[0m Port \033[1m${port}\033[0m nie może zostać udostępniony przez WSL2."
+      echo -e "To problem z przekazywaniem portów w WSL2/Hyper-V — port może być tymczasowo zablokowany przez Windows."
+      echo -e ""
+      echo -e "Możliwe rozwiązania:"
+      echo -e "  1. Uruchom w PowerShell (jako Administrator): \033[1mwsl --shutdown\033[0m, a następnie uruchom ponownie terminal WSL"
+      echo -e "  2. Zmień port \033[1m${port}\033[0m na inny w pliku \033[1m.env\033[0m"
+      echo -e "  3. Sprawdź zarezerwowane zakresy portów: \033[1mnetsh interface ipv4 show excludedportrange protocol=tcp\033[0m"
+    elif echo "${output}" | grep -q "address already in use\|port is already allocated"; then
+      local port
+      port=$(echo "${output}" | grep -oP ':\K[0-9]+(?= failed| ->)' | head -1 || true)
+      echo ""
+      echo -e "\033[41m\033[97m BŁĄD PORTU \033[0m Port \033[1m${port}\033[0m jest już zajęty przez inny proces."
+      echo -e "Zatrzymaj proces używający tego portu lub zmień wartość portu w pliku \033[1m.env\033[0m"
+    elif echo "${output}" | grep -q "no space left on device"; then
+      echo ""
+      echo -e "\033[41m\033[97m BŁĄD DYSKU \033[0m Brak miejsca na dysku. Wyczyść nieużywane obrazy: \033[1mdocker system prune\033[0m"
+    fi
+    exit ${exit_code}
+  fi
+}
+
+start_action() {
+  local client resume_report resume_code=0 resumed not_resumed issued not_issued not_renewed cert_report cert_code=0
+  local reload_report="" reload_code=0 placeholder=0 wait_code=0 volume_err="" other_volumes="" volume
+  local volume_state=0 volume_list legacy_projects project unknown_volumes=0 pending_volumes=""
+  local kind legacy_volumes=""
+  # The placeholder from .env.example is public: with it, every container in devnet could log
+  # in to MariaDB as root. A hub with no database yet refuses to start — nothing has been
+  # created, so the fix is one edit of .env. A hub whose database already exists is only warned
+  # (after the summary): refusing would leave no way to bring it up and change the password.
+  # Only a successful inspection shows that the database exists, and only Docker's "no such
+  # volume" shows that it does not. Any other failure (Docker not running, no access to its
+  # socket) leaves the question open, so start stops there too: going on could let a new
+  # database be created with the placeholder. The message is Docker's own error, not advice
+  # about the password, which may be perfectly fine for an existing hub. The volume is the only
+  # sign there is: one left empty by a first start that failed before MariaDB initialized
+  # passes as existing.
+  if [ "${DB_ROOT_PASSWORD}" = "${PLACEHOLDER_ROOT_PASSWORD}" ]; then
+    if volume_err=$(docker volume inspect "${DB_VOLUME}" 2>&1 >/dev/null); then
+      placeholder=1
+    elif [[ "${volume_err}" == *"o such volume"* ]]; then
+      _error_en "\033[1mDB_ROOT_PASSWORD\033[0m in \033[1m.env\033[0m is still the placeholder from \033[1m.env.example\033[0m."
+      echo -e "Set your own password first, for example the output of \033[1mopenssl rand -hex 16\033[0m, then run \033[1m./docker start\033[0m again." >&2
+      return 1
+    else
+      _error_en "Could not check whether the database volume \033[1m${DB_VOLUME}\033[0m exists. Docker answered:"
+      printf '%s\n' "${volume_err}" >&2
+      echo -e "Nothing was started. \033[1m.env\033[0m still holds the placeholder password, so the hub starts only once Docker can tell whether a database already exists. Is Docker running?" >&2
+      return 1
+    fi
+  fi
+  # About to create the database volume while one of a hub under another Compose project name
+  # exists (see _require_hub_project; here that hub's containers are already gone): the databases
+  # the user expects are probably there. Only noted — the volume may just as well be a leftover —
+  # and said after the summary. Kept in a file until then: this start may fail after creating
+  # the volume (a busy port, a slow first initialization), and the next one would not look.
+  # Docker has to answer both questions — whether the hub's volume exists and which others do.
+  # Taking an error for "no" would create the database without the notice, or drop a note that
+  # is still true; start stops instead, before anything is created.
+  _volume_state "${DB_VOLUME}" || volume_state=$?
+  if [ "${volume_state}" = 2 ]; then
+    _error_en "Could not check whether the database volume \033[1m${DB_VOLUME}\033[0m exists. Docker answered:"
+    printf '%s\n' "${VOLUME_ERR}" >&2
+    echo "Nothing was started. Is Docker running?" >&2
+    return 1
+  fi
+  if [ "${volume_state}" = 1 ]; then
+    # The stack DockerMaster 1.x made for every project has a volume with the same key — and one
+    # for Redis, which the hub never had. Such a volume is usually that project's own database,
+    # so it gets a notice of its own. It is not left out: a 1.x stack upgraded in a directory
+    # with another name is this hub, and its databases are in exactly such a volume.
+    if ! volume_list=$(docker volume ls --filter "label=com.docker.compose.volume=${DB_VOLUME_KEY}" \
+           --format '{{.Name}}{{"\t"}}{{.Label "com.docker.compose.project"}}' 2>/dev/null) \
+       || ! legacy_projects=$(docker volume ls --filter "label=com.docker.compose.volume=internal-redis" \
+           --format '{{.Label "com.docker.compose.project"}}' 2>/dev/null); then
+      _error_en "Could not list Docker's volumes, so it is unknown whether a database of this hub already exists under another name."
+      echo -e "Nothing was started. Is Docker running? \033[1mdocker volume ls\033[0m shows Docker's own error." >&2
+      return 1
+    fi
+    other_volumes=""
+    while IFS=$'\t' read -r volume project; do
+      if [ -z "${volume}" ] || [ "${volume}" = "${DB_VOLUME}" ]; then
+        continue
+      fi
+      if [ -n "${project}" ] && grep -qxF -- "${project}" <<< "${legacy_projects}"; then
+        volume+=$'\t'"1.x"
+      fi
+      other_volumes+="${volume}"$'\n'
+    done <<< "${volume_list}"
+    other_volumes=${other_volumes%$'\n'}
+    # A note left by an earlier start that created nothing is replaced or dropped. The list is
+    # kept in pending_volumes as well, for the end of this start: a note that cannot be written
+    # (a full disk) then costs the notice only if this start fails, so it does not stop the
+    # start. Written next to the file and moved, so a failed write leaves no empty note.
+    if [ -n "${other_volumes}" ]; then
+      pending_volumes=${other_volumes}
+      { printf '%s\n' "${other_volumes}" > "${OTHER_HUB_VOLUMES_FILE}.tmp" \
+        && mv -f "${OTHER_HUB_VOLUMES_FILE}.tmp" "${OTHER_HUB_VOLUMES_FILE}"; } 2>/dev/null \
+        || rm -f "${OTHER_HUB_VOLUMES_FILE}.tmp" 2>/dev/null || true
+    else
+      rm -f "${OTHER_HUB_VOLUMES_FILE}" 2>/dev/null || true
+    fi
+  fi
+  _ensure_network
+  _ensure_certs --no-reload
+  # Restarted before compose up, which leaves a running Traefik as it is (and may exit on an
+  # error); the output is kept for after the spinner, which clears the screen.
+  if [ "${CERT_CREATED}" = "1" ] || [ -f "${RELOAD_PENDING}" ]; then
+    reload_report=$(_reload_traefik 2>&1) || reload_code=1
+  fi
+  _docker_compose_up
+
+  # The database container starts faster than the server accepts connections. We wait here
+  # so that ./docker db-create called right after start doesn't hit a dead end.
+  client=$(_db_client)
+  if [ -z "${client}" ]; then
+    wait_code=1
+  else
+    _wait_for_mariadb "${client}" || wait_code=$?
+  fi
+  if [ "${wait_code}" -ne 0 ]; then
+    _report_db_wait "${wait_code}"
+    return 1
+  fi
+
+  resume_report=$(_start_stopped_projects) || resume_code=$?
+  resumed=$(printf '%s\n' "${resume_report}" | sed -n 's/^started\t//p')
+  not_resumed=$(printf '%s\n' "${resume_report}" | sed -n 's/^failed\t//p')
+  # Projects with domains outside *.sf/*.wp.localhost get certificates right away.
+  cert_report=$(_issue_missing_certs) || cert_code=$?
+  issued=$(printf '%s\n' "${cert_report}" | sed -n 's/^ok\t//p')
+  not_issued=$(printf '%s\n' "${cert_report}" | sed -n 's/^fail\t//p')
+  not_renewed=$(printf '%s\n' "${cert_report}" | sed -n 's/^renewfail\t//p')
+
+  thend;
+  # Messages only after thend — thend calls clear, which would wipe them off the screen.
+  if [ -n "${resumed}" ]; then
+    echo ""
+    echo -e "\033[92m✔\033[0m Wznowione projekty: \033[1m${resumed//$'\n'/, }\033[0m"
+  fi
+  if [ -n "${issued}" ]; then
+    echo ""
+    echo -e "\033[92m✔\033[0m Wystawiono certyfikaty dla domen projektów: \033[1m${issued//$'\n'/, }\033[0m"
+  fi
+  if [ "${cert_code}" -ne 0 ]; then
+    echo ""
+    _error "Nie udało się wystawić certyfikatów dla: \033[1m${not_issued//$'\n'/, }\033[0m — HTTPS pod tymi domenami pokaże ostrzeżenie. Spróbuj: \033[1m./docker cert-add <domena>\033[0m"
+  fi
+  # The marker is still there when Docker did not answer or the marker could not be removed.
+  if [ "${reload_code}" -ne 0 ] || [ -f "${RELOAD_PENDING}" ]; then
+    echo ""
+    printf '%s\n' "${reload_report}" >&2
+  fi
+  if [ "${CERT_RENEWED}" = "1" ]; then
+    echo ""
+    _print_cert_renewed
+  fi
+  if [ "${CERT_RENEW_FAILED}" = "1" ]; then
+    echo ""
+    _print_cert_renew_failed
+  fi
+  if [ "${CERT_UNUSABLE}" = "1" ]; then
+    echo ""
+    _print_cert_unusable
+  fi
+  if [ -n "${not_renewed}" ]; then
+    echo ""
+    _warning_en "These certificates expire in less than 30 days and could not be issued again: \033[1m${not_renewed//$'\n'/, }\033[0m. They work until then. Try \033[1m./docker cert\033[0m."
+  fi
+  # By the marker, not by CA_CREATED: the CA may come from an earlier start that failed before
+  # it could say how to trust it.
+  [ ! -f "${CA_TRUST_PENDING}" ] || _print_new_ca_notice
+  # The note may come from an earlier start that failed after creating the volume; without a
+  # note the list of this start is used (see above). Volumes removed since then are left out:
+  # the notice says "exists". When Docker does not say whether one of them is still there, the
+  # note stays for the next start — nothing is said now, and nothing is forgotten.
+  if [ -s "${OTHER_HUB_VOLUMES_FILE}" ]; then
+    pending_volumes=$(cat "${OTHER_HUB_VOLUMES_FILE}" 2>/dev/null) || true
+  fi
+  if [ -n "${pending_volumes}" ]; then
+    other_volumes=""
+    while IFS=$'\t' read -r volume kind; do
+      [ -n "${volume}" ] || continue
+      volume_state=0
+      _volume_state "${volume}" || volume_state=$?
+      case "${volume_state}:${kind}" in
+        0:1.x) legacy_volumes="${legacy_volumes:+${legacy_volumes}, }${volume}" ;;
+        0:*) other_volumes="${other_volumes:+${other_volumes}, }${volume}" ;;
+        2:*) unknown_volumes=1 ;;
+      esac
+    done <<< "${pending_volumes}"
+    [ "${unknown_volumes}" = 1 ] || rm -f "${OTHER_HUB_VOLUMES_FILE}" 2>/dev/null || true
+    if [ "${unknown_volumes}" = 0 ] && [ -n "${legacy_volumes}" ]; then
+      echo ""
+      printf '\033[43m\033[30m WARNING \033[0m A new, empty database was created for this hub, and the database volume of a DockerMaster 1.x stack exists: \033[1m%s\033[0m\n' "$(_plain "${legacy_volumes}")" >&2
+      echo -e "If this hub is that stack, upgraded in a directory that is not called \033[1mdockermaster\033[0m, its databases are in that volume: see \"A hub created under another project name\" in \033[1mdocs/configuration.md\033[0m. If the volume is a separate 1.x project's, it holds that project's database: leave it as it is." >&2
+    fi
+    if [ "${unknown_volumes}" = 0 ] && [ -n "${other_volumes}" ]; then
+      echo ""
+      printf '\033[43m\033[30m WARNING \033[0m A new, empty database was created for this hub, and a volume like the hub'"'"'s database volume exists under another Compose project name: \033[1m%s\033[0m\n' "$(_plain "${other_volumes}")" >&2
+      echo -e "If databases you had in the hub are missing, the hub was first started with \033[1mCOMPOSE_PROJECT_NAME\033[0m set and they are in that volume: see \"A hub created under another project name\" in \033[1mdocs/configuration.md\033[0m. If nothing is missing, the volume is another project's: leave it as it is." >&2
+    fi
+  fi
+  if [ "${placeholder}" = "1" ]; then
+    echo ""
+    _warning_en "\033[1mDB_ROOT_PASSWORD\033[0m is still the placeholder from \033[1m.env.example\033[0m. It is public, and every container in the \033[1m${HUB_NETWORK}\033[0m network can log in to MariaDB as root with it."
+    echo -e "Change it as described in \"Changing the root password later\" in \033[1mdocs/configuration.md\033[0m." >&2
+  fi
+  if [ "${resume_code}" -ne 0 ]; then
+    echo ""
+    _error "Hub działa, ale nie udało się odczytać albo zapisać listy projektów zatrzymanych przez stop (\033[1m${STOPPED_PROJECTS_FILE}\033[0m). Sprawdź uprawnienia pliku i uruchom \033[1m./docker start\033[0m ponownie."
+    return 1
+  fi
+  # The hub is up, but not everything stop stopped came back — that isn't a success.
+  if [ -n "${not_resumed}" ]; then
+    echo ""
+    echo -e "\033[93m⚠\033[0m Nie udało się wznowić: \033[1m${not_resumed//$'\n'/, }\033[0m — zostają na liście do następnego \033[1m./docker start\033[0m. Przyczynę pokaże \033[1mdocker start <nazwa>\033[0m." >&2
+    return 1
+  fi
+  [ "${reload_code}" -eq 0 ] || return 1
+  # The hub is up, but its own addresses have no certificate a browser accepts.
+  [ "${CERT_UNUSABLE}" = "0" ] || return 1
+  return "${cert_code}"
+}
+
+stop_action() {
+  local tmp down_code=0 stopped resumable removed always
+  # Projects first: they use the hub's database, so they must finish before it goes away.
+  # When they can't be listed or stopped, the hub stays up: shut down under running
+  # projects it would cut them off from the database, and after a Docker restart they'd
+  # come up without it.
+  if ! stopped=$(_stop_project_containers); then
+    _error "Nie udało się zatrzymać kontenerów projektów — hub zostaje włączony. Sprawdź \033[1mdocker ps\033[0m oraz uprawnienia pliku \033[1m${STOPPED_PROJECTS_FILE}\033[0m i spróbuj ponownie."
+    return 1
+  fi
+
+  tmp=$(mktemp)
+  _compose down >"$tmp" 2>&1 &
+  local bg_pid=$!
+  _spin "$bg_pid" "Zatrzymuję kontenery Docker..."
+  wait "$bg_pid" || down_code=$?
+  if [ $down_code -ne 0 ]; then
+    cat "$tmp" >&2
+    echo -e "  \033[93m\u26a0\033[0m docker compose down zakończył się błędem (kod: ${down_code})" >&2
+  fi
+  rm -f "$tmp"
+  if [ -n "${stopped}" ]; then
+    resumable=$(printf '%s\n' "${stopped}" | awk -F'\t' '$3 != "true" { print $1 }')
+    removed=$(printf '%s\n' "${stopped}" | awk -F'\t' '$3 == "true" { print $1 }')
+    if [ -n "${resumable}" ]; then
+      echo -e "\033[92m✔\033[0m Zatrzymane projekty: \033[1m${resumable//$'\n'/, }\033[0m — wznowi je \033[1m./docker start\033[0m"
+    fi
+    if [ -n "${removed}" ]; then
+      echo -e "\033[92m✔\033[0m Zatrzymane kontenery jednorazowe (\033[1m--rm\033[0m): \033[1m${removed//$'\n'/, }\033[0m — Docker usunął je przy zatrzymaniu, start ich nie wznowi"
+    fi
+    # docker stop doesn't keep a container with restart: always down across a Docker restart:
+    # the daemon starts it again, before the hub. We can't fix that from here, so we say so.
+    always=$(printf '%s\n' "${stopped}" | awk -F'\t' '$2 == "always" { print $1 }')
+    if [ -n "${always}" ]; then
+      echo -e "\033[93m⚠\033[0m Polityka \033[1mrestart: always\033[0m: \033[1m${always//$'\n'/, }\033[0m — po restarcie Dockera wstaną same, bez huba. Ustaw w projekcie \033[1mrestart: unless-stopped\033[0m." >&2
+    fi
+  fi
+  # Without this the function ends on rm -f, which always returns 0, and ./docker stop
+  # reported success despite a failed compose down.
+  return "${down_code}"
+}
+
+# Running project containers with the restart policy unless-stopped/always that bind-mount
+# only directories — for ./docker status. At a Windows start Docker Desktop resumes containers
+# before WSL makes the project directories available, and mounts an empty directory in place of
+# each missing source. Over a directory that does not fail: the container runs with it empty, and
+# autostart.sh, which brings back only containers that failed to start, cannot tell. Over a file
+# the container already has — any file mount, from its earlier starts — it fails with "not a
+# directory", and autostart.sh brings it back once WSL is ready. Files Docker Desktop serves from
+# its own VM (/etc, /proc, /sys, /dev, /run, /var/run, /var/lib/docker) or from Windows drives
+# (/mnt) do not count. Prints "name<US>guard source<US>recreate command" per container
+# (US = \x1f); the last two are empty for a container not started by Compose. The command
+# recreates just that service with all of the project's compose files, env files and its project
+# name. Returns 1 when the check could not run, so status does not pass that off as "all guarded".
+_directory_only_projects() {
+  local listing rows kind id name policy config workdir project service envfile src f rel
+  local -a ids=() files=() envs=()
+  local -A c_name=() c_policy=() c_cmd=() c_guard=() c_dirs=() c_files=()
+  listing=$(_running_project_containers '{{.ID}}') || return 1
+  [ -n "${listing}" ] || return 0
+  mapfile -t ids <<< "${listing}"
+  # One inspect for all of them: a C row per container, then an M row per bind mount source.
+  # Fields are split on \x1f: it is not whitespace for IFS, so an empty field stays a field.
+  # A container gone since the listing makes inspect exit 1 for it alone; the rest still print.
+  # The {{if .Config.Labels}} guards: a container whose labels are null (not {}) would make index
+  # fail with "index of untyped nil" in docker's raw-JSON fallback, and that loses all output.
+  rows=$(docker inspect -f '{{$c := .}}C{{"\x1f"}}{{.Id}}{{"\x1f"}}{{.Name}}{{"\x1f"}}{{.HostConfig.RestartPolicy.Name}}{{"\x1f"}}{{if .Config.Labels}}{{index .Config.Labels "com.docker.compose.project.config_files"}}{{end}}{{"\x1f"}}{{if .Config.Labels}}{{index .Config.Labels "com.docker.compose.project.working_dir"}}{{end}}{{"\x1f"}}{{if .Config.Labels}}{{index .Config.Labels "com.docker.compose.project"}}{{end}}{{"\x1f"}}{{if .Config.Labels}}{{index .Config.Labels "com.docker.compose.service"}}{{end}}{{"\x1f"}}{{if .Config.Labels}}{{index .Config.Labels "com.docker.compose.project.environment_file"}}{{end}}{{"\n"}}{{range .Mounts}}{{if eq .Type "bind"}}M{{"\x1f"}}{{$c.Id}}{{"\x1f"}}{{.Source}}{{"\n"}}{{end}}{{end}}' "${ids[@]}" 2>/dev/null)
+  # Every container prints a C row, so nothing at all means inspect itself failed.
+  [ -n "${rows}" ] || return 1
+  while IFS=$'\x1f' read -r kind id name policy config workdir project service envfile; do
+    case "${kind}" in
+      C)
+        # A label the container does not have prints as "<no value>" (or nothing).
+        [ "${config}" != "<no value>" ] || config=""
+        [ "${workdir}" != "<no value>" ] || workdir=""
+        [ "${project}" != "<no value>" ] || project=""
+        [ "${service}" != "<no value>" ] || service=""
+        [ "${envfile}" != "<no value>" ] || envfile=""
+        c_name[${id}]=${name#/}; c_policy[${id}]=${policy}
+        if [ -z "${config}" ] || [ -z "${project}" ] || [ -z "${service}" ]; then
+          continue
+        fi
+        # Without a recorded project directory Compose used the first file's directory.
+        [ -n "${workdir}" ] || workdir=$(dirname -- "${config%%,*}")
+        # Every compose file of the project (an override too), relative to the project
+        # directory — Compose resolves "./" against it — or in full when it lies outside.
+        IFS=, read -r -a files <<< "${config}"
+        c_cmd[${id}]="cd $(printf '%q' "${workdir}") && docker compose -p $(printf '%q' "${project}") --project-directory ."
+        for f in "${files[@]}"; do
+          rel=${f#"${workdir%/}"/}
+          [ "${rel}" = "${f}" ] || rel="./${rel}"
+          c_cmd[${id}]+=" -f $(printf '%q' "${rel}")"
+        done
+        # Env files given with --env-file (the label is empty for the default .env): without
+        # them the variables would be interpolated differently and the service would change.
+        envs=()
+        [ -z "${envfile}" ] || IFS=, read -r -a envs <<< "${envfile}"
+        for f in "${envs[@]}"; do
+          rel=${f#"${workdir%/}"/}
+          [ "${rel}" = "${f}" ] || rel="./${rel}"
+          c_cmd[${id}]+=" --env-file $(printf '%q' "${rel}")"
+        done
+        c_cmd[${id}]+=" up -d $(printf '%q' "${service}")"
+        # The guard: the first compose file.
+        rel=${files[0]#"${workdir%/}"/}
+        [ "${rel}" = "${files[0]}" ] || rel="./${rel}"
+        c_guard[${id}]=${rel} ;;
+      M)
+        src=${name}
+        # Not from the WSL distro: Docker Desktop serves these itself (its VM, Windows drives),
+        # so they are there before WSL is and do not fail.
+        case "${src}" in
+          /etc|/etc/*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|/var/run|/var/run/*|/var/lib/docker|/var/lib/docker/*|/mnt|/mnt/*) continue ;;
+        esac
+        if [ -d "${src}" ]; then
+          c_dirs[${id}]=1
+        elif [ -e "${src}" ]; then
+          c_files[${id}]=1
+        fi ;;
+    esac
+  done <<< "${rows}"
+  for id in "${!c_name[@]}"; do
+    case "${c_policy[${id}]}" in unless-stopped|always) ;; *) continue ;; esac
+    if [ -z "${c_dirs[${id}]:-}" ] || [ -n "${c_files[${id}]:-}" ]; then
+      continue
+    fi
+    printf '%s\x1f%s\x1f%s\n' "${c_name[${id}]}" "${c_guard[${id}]:-}" "${c_cmd[${id}]:-}"
+  done | sort
+}
+
+status_action() {
+  local projects name guard cmd dir_only warn services
+  # The hub's own services, by name: asked without names, Compose also lists every other
+  # container that carries the hub's project label and prints its service label as it is,
+  # escape sequences included. Such a container is a project container, listed below when it
+  # is in the hub's network.
+  services=$(_compose config --services)
+  mapfile -t services <<< "${services}"
+  _compose ps "${services[@]}"
+  echo ""
+  echo -e "\033[1mKontenery projektów w sieci ${HUB_NETWORK}:\033[0m"
+  projects=$(_running_project_containers '{{.Names}}\t{{.Status}}' | sed 's/^/  /')
+  echo "${projects:-  (brak)}"
+  warn='  \033[93m⚠\033[0m '
+  if ! dir_only=$(_directory_only_projects); then
+    echo -e "${warn}Nie udało się sprawdzić, które kontenery projektów montują tylko katalogi (zawiódł docker ps lub docker inspect) — nie wiadomo, czy któryś potrzebuje zabezpieczenia"
+  fi
+  # printf with %s for names and paths: a backslash in them must not act as an escape. The guard
+  # path comes from a container label, and a label or a mount path holding a newline and \x1f can
+  # pass for a whole row of _directory_only_projects, name included — so control characters are
+  # taken out of both. The command is built with printf %q, which writes them as text.
+  while IFS=$'\x1f' read -r name guard cmd; do
+    [ -n "${name}" ] || continue
+    if [ -n "${cmd}" ]; then
+      printf "${warn}"'\033[1m%s\033[0m montuje tylko katalogi — po restarcie Windows może wstać z pustymi. Dopisz w jego volumes: \033[1m- %s:/.wsl-ready:ro\033[0m i odtwórz go: \033[1m(%s)\033[0m (docs/pl/autostart.md)\n' \
+        "$(_plain "${name}")" "$(_plain "${guard}")" "${cmd}"
+    else
+      printf "${warn}"'\033[1m%s\033[0m montuje tylko katalogi — po restarcie Windows może wstać z pustymi. Podepnij mu też jeden plik projektu tylko do odczytu, np. na /.wsl-ready, i utwórz go na nowo (docs/pl/autostart.md)\n' \
+        "$(_plain "${name}")"
+    fi
+  done <<< "${dir_only}"
+  echo ""
+  echo -e "\033[1mTrasy do aplikacji na hoście:\033[0m"
+  _list_routes
+  echo ""
+  echo -e "\033[1mCertyfikaty dodatkowych domen:\033[0m"
+  _list_certs
+}
+
+cert_action() {
+  if ! _have_ca && ! _generate_ca; then
+    _print_ca_failed
+    return 1
+  fi
+  # start, cert-add and route-add send the user here when they could not issue it.
+  if ! _generate_cert; then
+    _error_en "The hub's main certificate could not be issued. The current one, if there is one, was left as it is."
+    _print_cert_dir_hint "run \033[1m./docker cert\033[0m again"
+    return 1
+  fi
+  echo -e "\033[92m✔\033[0m Certyfikat wystawiony dla: \033[1m${CERT_DOMAINS}\033[0m"
+  # Additional domain certificates are reissued too — after a CA swap the old ones would stop
+  # being valid. A failure of one doesn't stop the others or the Traefik reload, but ends
+  # the command with an error code.
+  local renew_code=0
+  _reissue_domain_certs || renew_code=1
+
+  _reload_traefik || renew_code=1
+  # By the marker, as in start: the CA may come from an earlier command that failed later on.
+  [ ! -f "${CA_TRUST_PENDING}" ] || _print_new_ca_notice
+  return "${renew_code}"
+}
+
+# ./docker stop takes the autostart pass lock (see autostart.sh), so a watcher pass running at
+# the same moment cannot bring a project back while stop takes it down. start does not need it:
+# a project the watcher restores during start is one start would resume anyway, and holding the
+# lock through compose up and the MariaDB wait would stall the watcher. Released at exit. A pass takes seconds; one still running after five
+# minutes is stuck, and the command goes ahead with a warning rather than hang. Without a state
+# directory there is no autostart to wait for.
+_autostart_lock() {
+  local dir="${XDG_STATE_HOME:-${HOME}/.local/state}/dockermaster"
+  [ -d "${dir}" ] || return 0
+  exec 6>"${dir}/autostart.lock" || return 0
+  flock -n 6 && return 0
+  echo "Czekam, aż autostart skończy trwający przebieg…"
+  flock -w 300 6 || echo -e "\033[93m⚠\033[0m Przebieg autostartu trwa ponad 5 minut — kontynuuję bez czekania." >&2
+}
+
+# help, the version and an unknown command need nothing from the machine.
+case "${1:-}" in
+    start)
+        _require_docker || exit 1
+        _require_openssl || exit 1
+        _require_hub_project || exit 1
+        ;;
+    stop)
+        _require_docker || exit 1
+        _require_hub_project || exit 1
+        ;;
+    status)
+        # openssl: status says which extra certificates are valid, and without it every one of
+        # them would be shown as broken.
+        _require_docker || exit 1
+        _require_openssl || exit 1
+        _require_hub_project || exit 1
+        ;;
+    db-create|db-list|db-dump|db-import|db-drop)
+        # db-create checks for openssl itself, and only when it has a password to generate.
+        _require_docker || exit 1
+        ;;
+    cert|cert-add)
+        # Docker is optional here: without it there is no Traefik to reload. route-add checks for
+        # openssl itself, and only when the domain needs a certificate of its own.
+        _require_openssl || exit 1
+        ;;
+esac
+
+case "${1:-}" in
+    "start")
+        start_action
+        ;;
+    "stop")
+        _autostart_lock
+        stop_action
+        ;;
+    "status")
+        status_action
+        ;;
+    "db-create")
+        db_create_action "${@:2}"
+        ;;
+    "db-list")
+        db_list_action
+        ;;
+    "db-dump")
+        db_dump_action "${@:2}"
+        ;;
+    "db-import")
+        db_import_action "${@:2}"
+        ;;
+    "db-drop")
+        db_drop_action "${@:2}"
+        ;;
+    "route-add")
+        route_add_action "${@:2}"
+        # The route is saved, but an error about the main certificate was printed on the way.
+        [ "${CERT_UNUSABLE}" = "0" ] || exit 1
+        ;;
+    "route-remove")
+        route_remove_action "${@:2}"
+        ;;
+    "cert")
+        cert_action
+        ;;
+    "cert-add")
+        cert_add_action "${@:2}"
+        # As above: the domain has its certificate, the hub's own addresses still fail.
+        [ "${CERT_UNUSABLE}" = "0" ] || exit 1
+        ;;
+    "cert-remove")
+        cert_remove_action "${@:2}"
+        ;;
+    help|--help|-h)
+        help
+        ;;
+    --version)
+        echo "DockerMaster ${VERSION}"
+        ;;
+    "")
+        help
+        exit 1
+        ;;
+    *)
+        # printf with %s: the word is whatever was typed, and echo -e would act on a backslash in it.
+        printf '\033[41m\033[97m ERROR \033[0m Unknown command \033[1m%s\033[0m. Run \033[1m./docker help\033[0m to see the list of commands.\n' "$(_plain "$1")" >&2
+        exit 1
+        ;;
+esac
