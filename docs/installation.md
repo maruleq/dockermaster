@@ -209,6 +209,8 @@ It sets up a small background watcher (a systemd user service, plus a fallback l
 ## What next?
 
 - 🚀 [Create your first application, step by step](new-application.md) — from an empty folder to `https://myapp.localhost` with a database and mail.
+- 📰 [WordPress, step by step](wordpress.md) — a new site at `https://myblog.wp.localhost`, or a copy of one you already have.
+- 🎼 [Symfony, step by step](symfony.md) — an application at `https://notes.sf.localhost` that runs directly in WSL.
 - 🔌 [Connecting projects](connecting-projects.md) — the reference for any app, in a container or running in WSL.
 - 🗄️ [Create a database for it](databases.md).
 - ⚙️ [Updating and uninstalling the hub](configuration.md#updating-the-hub).

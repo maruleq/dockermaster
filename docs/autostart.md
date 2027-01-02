@@ -103,7 +103,7 @@ To keep a container down for good, stop it or remove it, or set `docker update -
 
 ## Symfony apps that run directly in WSL
 
-Once after each start of WSL — so after every Windows restart — the watcher also starts the development servers of your Symfony apps. An app counts when it has a route added with [`./docker route-add`](connecting-projects.md) from a directory that contains `bin/console`: the route remembers that directory and the port. As soon as the hub's database runs, the watcher runs for each of them:
+Once after each start of WSL — so after every Windows restart — the watcher also starts the development servers of your Symfony apps. An app counts when it has a route added with [`./docker route-add`](connecting-projects.md) from a directory that contains `bin/console`: the route remembers that directory and the port. ([Symfony, step by step](symfony.md) sets up such an app from scratch.) As soon as the hub's database runs, the watcher runs for each of them:
 
 ```bash
 symfony server:start --dir=<project directory> --port=<port of the route> --no-tls --listen-ip=127.0.0.1 -d

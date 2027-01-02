@@ -86,7 +86,7 @@ Recommended: make the hub and your projects come back by themselves after every 
 ./autostart.sh --install
 ```
 
-👉 Next step: [create your first application, step by step](docs/new-application.md).
+👉 Next step: [WordPress](docs/wordpress.md), [Symfony](docs/symfony.md) or [an application of your own](docs/new-application.md), each step by step.
 
 ---
 
@@ -130,6 +130,8 @@ The script works from any directory, e.g. `../dockermaster/docker db-dump myproj
 |---|---|
 | 📦 [Installation](docs/installation.md) | Windows, WSL2, Docker Desktop and the hub — step by step, from a clean machine |
 | 🚀 [A new application, step by step](docs/new-application.md) | From an empty folder to `https://myapp.localhost` with a trusted certificate, a database and mail |
+| 📰 [WordPress, step by step](docs/wordpress.md) | A new site at `https://myblog.wp.localhost`, or a copy of one you already have |
+| 🎼 [Symfony, step by step](docs/symfony.md) | From a clean Ubuntu to `https://notes.sf.localhost` with a database, mail and tests |
 | 🔌 [Connecting projects](docs/connecting-projects.md) | The reference for any project — in a container (labels) or running directly in WSL (`route-add`) |
 | 🗄️ [Databases](docs/databases.md) | Project accounts, dumps, imports, SQL clients, phpMyAdmin |
 | 🔒 [HTTPS and certificates](docs/https.md) | The local CA, certificates for any domain, trusting the CA in Windows and Firefox, renewing |

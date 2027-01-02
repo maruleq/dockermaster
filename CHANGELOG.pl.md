@@ -13,6 +13,12 @@ Wersje starsze niż 2.5.0 powstawały w prywatnym repozytorium, dlatego nie maj�
 
 ## [Nieopublikowane]
 
+### Dokumentacja
+
+- **Dwa nowe przewodniki: [WordPress](docs/pl/wordpress.md) i [Symfony](docs/pl/symfony.md) krok po kroku.** Pierwszy zakłada stronę w kontenerze z WP-CLI, wgrywaniem plików do 64 MB, e-mailami w Mailpicie i działającymi zadaniami zaplanowanymi. Pokazuje też, jak pracować na kopii prawdziwej strony, żeby jej wtyczki nie sięgały na zewnątrz. Drugi zaczyna od czystego Ubuntu i dochodzi do bazy, poczty, migracji i testów. Każde polecenie zostało wykonane dosłownie na Ubuntu 26.04, a dla Symfony także na 24.04.
+- **Rozwiązywanie problemów obejmuje błędy typowe dla WordPressa i Symfony:** błąd zapytania zwrotnego, `could not find driver`, brak tabeli `messenger_messages`, odnośniki zaczynające się od `http://` oraz serwer Symfony, który po restarcie Windows rzekomo już działa (*already running*).
+- **[Bazy danych](docs/pl/bazy-danych.md) ostrzegają przed zrzutem, który wskazuje własną bazę.** `db-import` zapisuje taki plik do tamtej bazy, a nie do tej z polecenia.
+
 ---
 
 ## [2.5.0] — 2027-01-01

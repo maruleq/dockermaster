@@ -32,7 +32,7 @@ cd ~/projects/myapp
 
 | What | Example | Rules |
 |---|---|---|
-| Project name | `myapp` | Lowercase letters, digits and `_`; it is also the name of the database and its account |
+| Project name | `myapp` | Lowercase letters, digits and `_`, starting with a letter; it is also the name of the database and its account |
 | Domain | `myapp.localhost` | Any name ending in `.localhost`, in lowercase letters, digits and hyphens, e.g. `shop.localhost` or `api.myapp.localhost` |
 | Router name | `myapp` | Unique across all your projects — Traefik uses it to tell projects apart |
 
@@ -196,7 +196,7 @@ Something not right? `~/dockermaster/docker status` lists the project's containe
 
 ## Your own application
 
-The steps stay the same for any language or framework — only the application and its container differ.
+The steps stay the same for any language or framework — only the application and its container differ. [WordPress](wordpress.md) and [Symfony](symfony.md) have guides of their own.
 
 **In a container** (any image — Node.js, Python, Go, Ruby, Java…), keep this checklist:
 

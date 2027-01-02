@@ -86,7 +86,7 @@ Zalecane: żeby hub i projekty wracały same po każdym restarcie Windows i Dock
 ./autostart.sh --install
 ```
 
-👉 Następny krok: [utwórz pierwszą aplikację krok po kroku](docs/pl/nowa-aplikacja.md).
+👉 Następny krok: [WordPress](docs/pl/wordpress.md), [Symfony](docs/pl/symfony.md) albo [własna aplikacja](docs/pl/nowa-aplikacja.md), każde krok po kroku.
 
 ---
 
@@ -127,6 +127,8 @@ Skrypt działa z dowolnego katalogu, np. `../dockermaster/docker db-dump mojproj
 |---|---|
 | 📦 [Instalacja](docs/pl/instalacja.md) | Windows, WSL2, Docker Desktop i hub — krok po kroku, od czystego komputera |
 | 🚀 [Nowa aplikacja krok po kroku](docs/pl/nowa-aplikacja.md) | Od pustego katalogu do `https://mojaapka.localhost` z zaufanym certyfikatem, bazą i pocztą |
+| 📰 [WordPress krok po kroku](docs/pl/wordpress.md) | Nowa strona pod `https://mojblog.wp.localhost` albo kopia tej, którą już masz |
+| 🎼 [Symfony krok po kroku](docs/pl/symfony.md) | Od czystego Ubuntu do `https://notatki.sf.localhost` z bazą, pocztą i testami |
 | 🔌 [Podłączanie projektów](docs/pl/podlaczanie-projektow.md) | Dokumentacja dla dowolnego projektu — w kontenerze (etykiety) albo wprost w WSL (`route-add`) |
 | 🗄️ [Bazy danych](docs/pl/bazy-danych.md) | Konta projektów, zrzuty, importy, klienci SQL, phpMyAdmin |
 | 🔒 [HTTPS i certyfikaty](docs/pl/https.md) | Lokalne CA, certyfikaty dla dowolnych domen, zaufanie w Windows i Firefoksie, odnawianie |

@@ -12,7 +12,7 @@ The hub does not run your application — your project does. **Any application t
 In both cases you get an `https://` domain with a trusted certificate, a database in the shared MariaDB and a mailbox in Mailpit.
 
 > [!TIP]
-> Setting up a project for the first time? Follow [A new application, step by step](new-application.md) — it walks through a complete example. This page is the reference behind it.
+> Setting up a project for the first time? Follow a guide with a complete example: [a new application](new-application.md), [WordPress](wordpress.md) or [Symfony](symfony.md). This page is the reference behind them.
 
 ---
 

@@ -12,7 +12,7 @@ Hub nie uruchamia Twojej aplikacji — robi to projekt. **Z huba może korzysta�
 W obu przypadkach dostajesz domenę `https://` z zaufanym certyfikatem, bazę we wspólnej MariaDB i skrzynkę w Mailpicie.
 
 > [!TIP]
-> Zakładasz projekt pierwszy raz? Przejdź [Nowa aplikacja krok po kroku](nowa-aplikacja.md) — prowadzi przez kompletny przykład. Ta strona to stojąca za nim dokumentacja.
+> Zakładasz projekt pierwszy raz? Skorzystaj z przewodnika z kompletnym przykładem: [nowa aplikacja](nowa-aplikacja.md), [WordPress](wordpress.md) albo [Symfony](symfony.md). Ta strona to stojąca za nimi dokumentacja.
 
 ---
 
