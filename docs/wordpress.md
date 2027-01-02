@@ -59,7 +59,7 @@ FROM wordpress:php8.4-apache
 # WP-CLI: WordPress from the command line
 COPY --from=wordpress:cli-php8.4 /usr/local/bin/wp /usr/local/bin/wp
 # PHP accepts files up to 2 MB by default; most photos are larger
-RUN printf 'upload_max_filesize = 64M\npost_max_size = 64M\n' > /usr/local/etc/php/conf.d/uploads.ini
+RUN printf 'upload_max_filesize = 64M\npost_max_size = 72M\n' > /usr/local/etc/php/conf.d/uploads.ini
 ```
 
 `docker-compose.yml`:
