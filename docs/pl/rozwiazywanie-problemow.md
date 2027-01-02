@@ -88,7 +88,32 @@ Potem uruchom `./docker cert`, a jeśli hub nie działa — `./docker start`. Gd
 
 ## Adres projektu zwraca 502 / Bad Gateway
 
-Dla aplikacji działającej w WSL (`route-add`): aplikacja nie działa albo działa na innym porcie niż w trasie. Sprawdź port trasy w `./docker status` i uruchom aplikację na tym porcie (np. `npm run dev -- --port …`).
+Dla aplikacji działającej w WSL (`route-add`): aplikacja nie działa albo działa na innym porcie niż w trasie. Sprawdź port trasy w `./docker status` i uruchom aplikację na tym porcie (np. `npm run dev -- --port …`). Jeśli po restarcie Windows `symfony server:start` twierdzi, że serwer już działa (*already running*), a strona nadal pokazuje błąd, uruchom `./autostart.sh --force`.
+
+## WordPress: błąd zapytania zwrotnego albo zaplanowane wpisy się nie publikują
+
+**Komunikat:** w panelu Stan witryny albo `cURL error 7: Failed to connect to … port 443`.
+
+WordPress otwiera własny adres, żeby wykonać zaplanowane zadania. Wewnątrz kontenera każda nazwa `*.localhost` oznacza sam kontener, więc zapytanie nie dociera do Traefika. Dodaj plik `local.php` z przewodnika [WordPress krok po kroku](wordpress.md#4-dodaj-ustawienia-lokalne); kieruje on też e-maile strony do Mailpita. Plik działa tylko w kontenerze, który ma pod `environment:` wiersz `WP_ENVIRONMENT_TYPE: local`, więc dopisz również ten wiersz i uruchom `docker compose up -d`. Na kopii prawdziwej strony najpierw zastosuj [zabezpieczenia dla kopii](wordpress.md#9-kopia-istniejącej-strony), bo z tym plikiem jej zadania zaplanowane zaczynają się uruchamiać.
+
+## Symfony: `could not find driver` albo brak tabeli `messenger_messages`
+
+**`could not find driver`** — PHP nie ma sterownika do bazy, której szuka aplikacja. Jeśli projekt ma korzystać z PostgreSQL, zobacz [Projekt, który już masz](symfony.md#10-projekt-który-już-masz). Jeśli ma korzystać z MariaDB huba, sprawdź po kolei, a po zmianie zatrzymaj i uruchom serwer Symfony:
+
+- W `.env.local` brakuje wiersza `DATABASE_URL`, a jeśli błąd zgłaszają testy — w `.env.test.local`. Bez niego nowy projekt szuka PostgreSQL.
+- Działają kontenery z własnego `compose.yaml` projektu i aplikacja łączy się z nimi. Zatrzymaj je przez `docker compose down`.
+- PHP nie ma sterownika MySQL, którego wymaga MariaDB: `sudo apt install php-mysql`.
+
+**`Table '….messenger_messages' doesn't exist`** — aplikacja odkłada e-maile do kolejki. Dopisz `MESSENGER_TRANSPORT_DSN=sync://` do `.env.local`.
+
+Wszystkie ustawienia wyjaśnia [Symfony krok po kroku](symfony.md#4-połącz-aplikację-z-hubem).
+
+## Odnośniki w aplikacji zaczynają się od `http://`
+
+Aplikacja dostaje od Traefika zwykłe HTTP i nie ufa nagłówkowi, który mówi, że przeglądarka użyła HTTPS. Każ jej zaufać proxy. Adres, któremu ma ufać, zależy od tego, gdzie działa aplikacja:
+
+- **Wprost w WSL** — `127.0.0.1`: [Symfony](symfony.md#4-połącz-aplikację-z-hubem), [inne frameworki](podlaczanie-projektow.md#warto-wiedzieć).
+- **W kontenerze** — prywatny adres z sieci Dockera, który może się zmieniać, więc niech ufa wszystkim sieciom prywatnym. Symfony: [ten sam plik](symfony.md#4-połącz-aplikację-z-hubem), `config/packages/traefik.yaml`, ale z wierszem `trusted_proxies: '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'`. Express: `app.set('trust proxy', 'uniquelocal')`.
 
 ## Kontenery są wyłączone po restarcie Windows albo Docker Desktop
 

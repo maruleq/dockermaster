@@ -207,6 +207,8 @@ Zakłada ono małe czuwanie w tle (usługę systemd użytkownika i zapasowy wpis
 ## Co dalej?
 
 - 🚀 [Utwórz pierwszą aplikację krok po kroku](nowa-aplikacja.md) — od pustego katalogu do `https://mojaapka.localhost` z bazą i pocztą.
+- 📰 [WordPress krok po kroku](wordpress.md) — nowa strona pod `https://mojblog.wp.localhost` albo kopia tej, którą już masz.
+- 🎼 [Symfony krok po kroku](symfony.md) — aplikacja pod `https://notatki.sf.localhost`, działająca wprost w WSL.
 - 🔌 [Podłączanie projektów](podlaczanie-projektow.md) — dokumentacja dla dowolnej aplikacji, w kontenerze albo w WSL.
 - 🗄️ [Załóż dla niego bazę](bazy-danych.md).
 - ⚙️ [Aktualizacja i odinstalowanie huba](konfiguracja.md#aktualizacja-huba).

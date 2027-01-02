@@ -32,7 +32,7 @@ cd ~/projekty/mojaapka
 
 | Co | Przykład | Zasady |
 |---|---|---|
-| Nazwa projektu | `mojaapka` | Małe litery, cyfry i `_`; to także nazwa bazy i jej konta |
+| Nazwa projektu | `mojaapka` | Małe litery, cyfry i `_`, zaczynając od litery; to także nazwa bazy i jej konta |
 | Domena | `mojaapka.localhost` | Dowolna nazwa kończąca się na `.localhost`, z małych liter, cyfr i łącznika, np. `sklep.localhost` albo `api.mojaapka.localhost` |
 | Nazwa routera | `mojaapka` | Unikalna wśród wszystkich Twoich projektów — po niej Traefik je rozróżnia |
 
@@ -196,7 +196,7 @@ Coś nie gra? `~/dockermaster/docker status` pokazuje kontener projektu i ostrze
 
 ## Twoja własna aplikacja
 
-Kroki są te same dla każdego języka i frameworka — różni się tylko aplikacja i jej kontener.
+Kroki są te same dla każdego języka i frameworka — różni się tylko aplikacja i jej kontener. [WordPress](wordpress.md) i [Symfony](symfony.md) mają osobne przewodniki.
 
 **W kontenerze** (dowolny obraz — Node.js, Python, Go, Ruby, Java…) pilnuj tej listy:
 

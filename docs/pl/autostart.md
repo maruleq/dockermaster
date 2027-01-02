@@ -103,7 +103,7 @@ Po `git pull` czuwanie samo zauważa nową wersję `autostart.sh` i na nią prze
 
 ## Aplikacje Symfony uruchamiane wprost w WSL
 
-Raz po każdym starcie WSL — czyli po każdym restarcie Windows — czuwanie uruchamia też serwery deweloperskie Twoich aplikacji Symfony. Dotyczy to aplikacji, której trasę dodano poleceniem [`./docker route-add`](podlaczanie-projektow.md) z katalogu zawierającego `bin/console`: trasa pamięta ten katalog i port. Gdy tylko działa baza huba, czuwanie wykonuje dla każdej z nich:
+Raz po każdym starcie WSL — czyli po każdym restarcie Windows — czuwanie uruchamia też serwery deweloperskie Twoich aplikacji Symfony. Dotyczy to aplikacji, której trasę dodano poleceniem [`./docker route-add`](podlaczanie-projektow.md) z katalogu zawierającego `bin/console`: trasa pamięta ten katalog i port. (Taką aplikację od zera zakłada przewodnik [Symfony krok po kroku](symfony.md).) Gdy tylko działa baza huba, czuwanie wykonuje dla każdej z nich:
 
 ```bash
 symfony server:start --dir=<katalog projektu> --port=<port trasy> --no-tls --listen-ip=127.0.0.1 -d

@@ -88,7 +88,32 @@ Then run `./docker cert`, or `./docker start` if the hub is not running. When on
 
 ## A project's address returns 502 / Bad Gateway
 
-For an app running in WSL (`route-add`): the app is not running, or not on the port in the route. Check `./docker status` for the route's port, and start the app on that port (e.g. `npm run dev -- --port …`).
+For an app running in WSL (`route-add`): the app is not running, or not on the port in the route. Check `./docker status` for the route's port, and start the app on that port (e.g. `npm run dev -- --port …`). If `symfony server:start` says *already running* after a Windows restart, but the page still shows the error, run `./autostart.sh --force`.
+
+## WordPress: a failed loopback request, or scheduled posts stay unpublished
+
+**Message:** in Site Health, or `cURL error 7: Failed to connect to … port 443`.
+
+WordPress opens its own address to run scheduled tasks. Inside a container every `*.localhost` name means the container itself, so the request never reaches Traefik. Add the `local.php` file from [WordPress, step by step](wordpress.md#4-add-the-local-settings); it also sends the site's e-mails to Mailpit. The file works only in a container with `WP_ENVIRONMENT_TYPE: local` under `environment:`, so add that line as well and run `docker compose up -d`. On a copy of a live site, first take [the precautions for a copy](wordpress.md#9-a-copy-of-an-existing-site), because with this file its scheduled tasks start to run.
+
+## Symfony: `could not find driver`, or `messenger_messages` doesn't exist
+
+**`could not find driver`** — PHP has no driver for the database the application is looking for. If your project is meant to use PostgreSQL, see [A project you already have](symfony.md#10-a-project-you-already-have). If it is meant to use the hub's MariaDB, check in turn, and stop and start the Symfony server after a change:
+
+- The `DATABASE_URL` line is missing from `.env.local`, or from `.env.test.local` when the error comes from tests. Without it a new project looks for PostgreSQL.
+- Containers from the project's own `compose.yaml` are running, and the application connects to them. Stop them with `docker compose down`.
+- PHP has no MySQL driver, which MariaDB needs: `sudo apt install php-mysql`.
+
+**`Table '….messenger_messages' doesn't exist`** — the application puts e-mails into a queue. Add `MESSENGER_TRANSPORT_DSN=sync://` to `.env.local`.
+
+Every setting is explained in [Symfony, step by step](symfony.md#4-connect-the-application-to-the-hub).
+
+## Links in the application start with `http://`
+
+The application receives plain HTTP from Traefik and does not trust the header that says the browser used HTTPS. Make it trust the proxy. The address to trust depends on where the application runs:
+
+- **Directly in WSL** — `127.0.0.1`: [Symfony](symfony.md#4-connect-the-application-to-the-hub), [other frameworks](connecting-projects.md#things-to-know).
+- **In a container** — a private address of the Docker network, which can change, so trust all private networks. Symfony: [the same file](symfony.md#4-connect-the-application-to-the-hub), `config/packages/traefik.yaml`, but with `trusted_proxies: '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16'`. Express: `app.set('trust proxy', 'uniquelocal')`.
 
 ## Containers are down after a Windows or Docker Desktop restart
 

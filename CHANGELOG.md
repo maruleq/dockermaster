@@ -12,6 +12,12 @@ Versions before 2.5.0 were developed in a private repository, so they have no ta
 
 ## [Unreleased]
 
+### Documentation
+
+- **Two new guides: [WordPress](docs/wordpress.md) and [Symfony](docs/symfony.md), step by step.** The WordPress guide sets up a site in a container with WP-CLI, uploads up to 64 MB, e-mails in Mailpit and scheduled tasks that work. It also shows how to work on a copy of a live site without its plugins reaching the outside world. The Symfony guide starts from a clean Ubuntu and ends with a database, mail, migrations and tests. Every command was run as written on Ubuntu 26.04, for Symfony on 24.04 as well.
+- **Troubleshooting covers errors typical of WordPress and Symfony:** a failed loopback request, `could not find driver`, a missing `messenger_messages` table, links that start with `http://`, and a Symfony server that claims to be *already running* after a Windows restart.
+- **[Databases](docs/databases.md) warns about a dump that names a database of its own.** `db-import` writes such a file to that database, not to the one in the command.
+
 ---
 
 ## [2.5.0] — 2027-01-01
